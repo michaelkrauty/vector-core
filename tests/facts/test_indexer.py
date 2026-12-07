@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import pytest
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import PointStruct, SparseVector
 
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
@@ -27,8 +28,11 @@ from vector_core.facts.database import FactStore
 from vector_core.facts.indexer import FACTS_CODEBASE_ID, FactIndexer, generate_fact_text
 from vector_core.settings import settings
 from vector_core.storage import fragment_recovery
-from vector_core.storage.embedding_fragments import is_derived_fragment
-from vector_core.storage.embedding_migration import active_embedding_collection
+from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
+from vector_core.storage.embedding_migration import (
+    active_embedding_collection,
+    embedding_collection_lock,
+)
 from vector_core.storage.fragment_recovery import FragmentGroupRecoveryError
 from vector_core.storage.qdrant import QdrantConnectionError, QdrantStorage, generate_point_id
 
@@ -62,6 +66,7 @@ def mock_storage(temp_dir, monkeypatch):
     storage.ensure_payload_indexes = AsyncMock()
     storage.upsert_batch = AsyncMock()
     storage.delete_by_filter = AsyncMock()
+    storage.delete_points = AsyncMock()
     storage.scroll_points = AsyncMock(return_value=[])
     storage.close = AsyncMock()
     storage.get_client = AsyncMock(
@@ -301,7 +306,7 @@ class TestIndexFactAtomic:
 
 
 class TestGenerationTargets:
-    async def test_force_rebuild_reads_deletes_and_upserts_one_generation(
+    async def test_force_rebuild_reads_and_upserts_one_generation(
         self, indexer, store, mock_storage, mock_embedder, migration
     ):
         fact = store.create("subject", "relates_to", "object", context="x" * 5000)
@@ -313,7 +318,9 @@ class TestGenerationTargets:
 
         mock_embedder.embed_all.side_effect = embed
         await indexer.index_all(force=True)
-        assert mock_storage.delete_by_filter.call_args.args[0] == "test_generation"
+        client = await mock_storage.get_client()
+        assert {call.args[0] for call in client.scroll.await_args_list} == {"test_generation"}
+        mock_storage.delete_by_filter.assert_not_awaited()
         assert mock_storage.upsert_batch.call_args.args[0] == "test_generation"
         point = mock_storage.upsert_batch.call_args.args[1][0]
         assert point.payload["content"] == mock_embedder.embed_all.call_args.args[0][0]
@@ -891,3 +898,124 @@ class TestCancellationAccounting:
 
         assert vocab.get_codebase_doc_count(FACTS_CODEBASE_ID) == 1
         assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+
+class TestForceRebuild:
+    async def test_embedding_outage_keeps_existing_facts(self, live, store, vocab):
+        facts = _make_facts(store, 2)
+        await live.index_all(force=True)
+        before = [await _fact_points(live, fact.id) for fact in facts]
+        store.update(facts[0].id, context="orchard")
+        live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
+
+        result = await live.index_all(force=True)
+
+        assert result["indexed"] == 0
+        assert [await _fact_points(live, fact.id) for fact in facts] == before
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+    async def test_only_facts_missing_from_the_store_are_deleted(self, live, store, vocab):
+        kept, gone = _make_facts(store, 2)
+        await live.index_all(force=True)
+        store.delete(gone.id)
+
+        await live.index_all(force=True)
+
+        assert len(await _fact_points(live, kept.id)) == 1
+        assert await _fact_points(live, gone.id) == []
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+    @pytest.mark.parametrize("named", [True, False])
+    async def test_malformed_marker_is_repaired_only_after_embedding(
+        self, live, store, vocab, named
+    ):
+        fact = _make_facts(store, 1)[0]
+        await live.index_all(force=True)
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        point_id = generate_point_id(f"fact:{fact.id}")
+        damage = {FRAGMENT_KEY: "broken", **({} if named else {"fact_id": None})}
+        await client.set_payload(target, damage, points=[point_id])
+        embed = live.embedder.embed_all.side_effect
+        live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
+        await live.index_all(force=True)
+        # An unowned point is deleted as stale; a named one survives the outage.
+        assert len(await client.retrieve(target, [point_id])) == named
+        live.embedder.embed_all.side_effect = embed
+        if not named:
+            await live.index_all(force=True)
+            await client.set_payload(target, damage, points=[point_id])
+
+        assert (await live.index_all(force=True))["indexed"] == 1
+
+        stored = await _fact_points(live, fact.id)
+        assert len(stored) == 1
+        assert stored[0].payload[FRAGMENT_KEY]["count"] == 1
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+    async def test_healthy_points_survive_other_value_errors(self, live, store, monkeypatch):
+        fact = _make_facts(store, 1)[0]
+        await live.index_all(force=True)
+        before = await _fact_points(live, fact.id)
+        monkeypatch.setattr(
+            indexer_module, "upsert_fragment_group", AsyncMock(side_effect=ValueError("other"))
+        )
+        assert (await live.index_all(force=True))["indexed"] == 0
+        assert await _fact_points(live, fact.id) == before
+
+    @pytest.mark.parametrize("fact_id", [None, 7])
+    async def test_points_without_a_fact_id_are_deleted(self, live, store, fact_id):
+        _make_facts(store, 1)
+        await live.index_all(force=True)
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        payload = {"type": "fact", **({} if fact_id is None else {"fact_id": fact_id})}
+        await client.upsert(
+            target,
+            [
+                PointStruct(
+                    id=123,
+                    vector={"dense": [1.0, 0.0], "sparse": SparseVector(indices=[], values=[])},
+                    payload=payload,
+                )
+            ],
+        )
+        await live.index_all(force=True)
+        assert await client.retrieve(target, [123]) == []
+
+    async def test_aborted_force_rebuild_keeps_vocab_aligned_after_deleted_fact(
+        self, live, store, vocab, monkeypatch
+    ):
+        kept, removed = _make_facts(store, 2)
+        await live.index_all(force=True)
+        store.delete(removed.id)
+
+        monkeypatch.setattr(
+            live,
+            "_index_fact",
+            AsyncMock(side_effect=QdrantConnectionError("storage down mid-rebuild")),
+        )
+        with pytest.raises(QdrantConnectionError):
+            await live.index_all(force=True)
+
+        assert await _fact_points(live, removed.id) == []
+        assert len(await _fact_points(live, kept.id)) == 1
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+
+async def test_bound_read_does_not_wait_for_the_collection_lock(live):
+    first = await live._read_generation()
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def writer():
+        async with embedding_collection_lock(live.storage, live.logical_name):
+            held.set()
+            await release.wait()
+
+    task = asyncio.create_task(writer())
+    try:
+        await held.wait()
+        assert await asyncio.wait_for(live._read_generation(), timeout=10) == first
+    finally:
+        release.set()
+        await task

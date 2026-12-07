@@ -9,6 +9,7 @@ Shared vector search infrastructure for MCP servers. Provides dense and sparse e
 - **Hybrid search** combining dense + sparse results with RRF (Reciprocal Rank Fusion)
 - **Qdrant vector storage** with health checks and automatic reconnection
 - **Persistent SQLite-backed embedding cache** to avoid redundant API calls
+- **Embedding model swaps** with shared profiles, resumable migration and rollback
 - **Cross-process embedding request limits** to protect a shared backend
 - **Recoverable sparse indices** through the append-only global vocabulary
 - **File discovery and change detection** with nested `.gitignore` / `.git/info/exclude`-aware path filtering (plus configurable extra ignore files)
@@ -94,6 +95,16 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_MAX_REQUEST_BYTES` | `None` | Optional serialized embedding HTTP body budget; batches are divided without shortening inputs |
 | `VECTOR_EMBEDDING_CACHE_NAMESPACE` | `None` | Stable model/deployment identity. Setting a non-empty value opts `embed_all()` into persistent reuse; leave unset to disable it |
 | `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` | `0` | Max embedding HTTP attempts across all local processes sharing an endpoint/model; waiting query requests are served before document requests. `0` disables cross-process limiting |
+| `VECTOR_EMBEDDING_CONFIG` | `$XDG_CONFIG_HOME/vector-core/embedding.toml` | Profile file path; empty or `none` disables it |
+| `VECTOR_EMBEDDING_PROFILE_NAME` | `None` | Select a named profile, overriding the file's own selection |
+| `VECTOR_EMBEDDING_API_KEY` | `None` | Bearer token for the embedding API |
+| `VECTOR_EMBEDDING_QUERY_SUFFIX` | `None` | Text appended to each query |
+| `VECTOR_EMBEDDING_DOCUMENT_SUFFIX` | `None` | Text appended to each document |
+| `VECTOR_EMBEDDING_QUERY_REQUEST_INSTRUCTION` | `None` | Request body `instruction` for queries |
+| `VECTOR_EMBEDDING_DOCUMENT_REQUEST_INSTRUCTION` | `None` | Request body `instruction` for documents |
+| `VECTOR_EMBEDDING_DIMENSIONS_PARAM` | `None` | Request body `dimensions`, for backends that can shorten vectors |
+| `VECTOR_EMBEDDING_AUTO_MIGRATE` | `always` | Whether a server may re-embed an index when it binds: `always`, `auto` (up to the limit below) or `never` |
+| `VECTOR_EMBEDDING_INLINE_MIGRATION_MAX_POINTS` | `500` | Largest index `auto` migrates |
 
 All processes using the same endpoint, model, and cache directory must use the
 same nonzero `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` value. During a rolling
@@ -113,6 +124,31 @@ back while queries keep arriving and resume as soon as none is waiting. The
 limiter uses `flock` lock files, so the cache directory must be on a local
 filesystem, and these guarantees hold only while the lock files stay in place:
 never delete the limiter directory or its files while any process uses them.
+
+### Embedding profiles
+
+Servers can share named embedding profiles in `~/.config/vector-core/embedding.toml`:
+
+```toml
+active = "small"
+
+[servers]
+notes = "large"  # override for one server
+
+[profiles.small]
+url = "http://localhost:8080"
+model = "small-embedder"
+dim = 768
+cache_namespace = "small-v1"
+
+[profiles.large]
+url = "http://localhost:8080"
+model = "large-embedder"
+dim = 2560
+cache_namespace = "large-v1"
+```
+
+Profile keys are the `VECTOR_EMBEDDING_*` settings in lower case without the prefix. Environment variables override an implicitly loaded profile, while a profile selected explicitly in code or with `--profile` takes precedence over embedding environment variables. If `VECTOR_EMBEDDING_MODEL` names a different model and no profile is selected explicitly, the profile is ignored with a warning. A server uses its `[servers]` override when its settings class sets `embedding_service_name`.
 
 ### Cache
 
@@ -255,7 +291,7 @@ async with embedding_collection_lock(storage, logical_name):
     await storage.upsert_batch(generation.physical_name, points)
 ```
 
-Hold the operation lock through all source mutations and vector writes. The helper creates a task-reentrant local process lock and checks an existing client's binding before returning a physical target. Concurrent clients wait up to at least one hour for an ongoing rebuild, rather than using the short ordinary file-lock timeout. Common loopback endpoint spellings share one lock. Reads can resolve without an outer lock, then retain the returned target throughout their operation. Reads by an already-bound client do not wait for the collection lock: when the active alias still names that client's generation and the generation still matches its resolved identity, `ensure_embedding_collection(lock_held=False)` without `payload_indexes` returns the binding without locking, so a search never queues behind a long write or a migration. `current_embedding_binding()` performs the same check on its own. Every other case takes the lock, including any call that requests payload indexes, which are ensured under it on every call. A replacement published right after that check leaves the read on the previous generation, which publication retains; the client's next operation then takes the lock and fails closed or rebinds. The `logical_name + "__active"` alias is a discovery pointer only: never query or write vectors through it. Shared collections migrate all point types together. An old client fails closed after a different identity becomes active; a fresh client can intentionally change the configured model. Returning to an earlier model copies current content rather than reusing an outdated generation.
+Hold the operation lock through all source mutations and vector writes. The helper creates a task-reentrant local process lock and checks an existing client's binding before returning a physical target. Concurrent clients wait up to at least one hour for an ongoing rebuild, rather than using the short ordinary file-lock timeout. Common loopback endpoint spellings share one lock. Reads can resolve without an outer lock, then retain the returned target throughout their operation. Reads by an already-bound client do not wait for the collection lock: when the active alias still names that client's generation and the generation still matches its resolved identity, `ensure_embedding_collection(lock_held=False)` without `payload_indexes` returns the binding without locking, so a search never queues behind a long write or a migration. `current_embedding_binding()` performs the same check on its own. An unbound client also binds without the lock when the active generation already holds its embedding space. Every other case takes the lock, including any call that requests payload indexes, which are ensured under it on every call. A replacement published right after that check leaves the read on the previous generation, which publication retains; the client's next operation then takes the lock and fails closed or rebinds. The `logical_name + "__active"` alias is a discovery pointer only: never query or write vectors through it. Shared collections migrate all point types together. An old client fails closed after a different identity becomes active; a fresh client can intentionally change the configured model. Returning to an earlier model requires an explicit rollback, which brings the retained generation up to date first.
 
 New index points retain the complete raw document input before role formatting. Use `embedding_text` when the input is not already retained, or `embedding_text_field="content"` when `content` contains the exact input. References must name a nonempty string in the same payload; invalid references fail closed. An explicit `embedding_text` takes precedence. Legacy documents, facts, and note chunks retain usable text. Legacy note summaries lack their original body excerpt, so the shared resolver creates a canonical summary from retained title, tags, and category and records `embedding_text_source="legacy-note-metadata"`. Their full retained chunks remain independently searchable. Truncated glossary definitions are recovered from the corresponding verified SQLite row. Unavailable required source content fails closed without publishing a partial build.
 
@@ -271,9 +307,30 @@ This is compensation under the caller's writer lock, not a cross-request Qdrant 
 
 Migration avoids duplicating text already retained in `content` and splits upserts using their serialized UTF-8 size, with a conservative 30 MiB request budget. A single point exceeding that budget produces an explicit size error without truncating source content. The original collection remains intact and an incomplete candidate is never selected. Deployments with a smaller server request limit may still require a smaller transport budget; migration never increases server limits automatically.
 
-An optional `finalize_candidate` callback can reconstruct domain-owned source groups before publication; its text resolver may return `None` to omit points belonging to those groups when retained inputs are unavailable. The callback must propagate every incomplete rebuild. Failed candidates stay unselected, retries build a fresh candidate, and originals remain available without their source files. Inventory and cleanup code must distinguish active generations from preserved and incomplete collections, and report canonical source counts separately from derived fragment counts.
+An optional `finalize_candidate` callback can reconstruct domain-owned source groups before publication; its text resolver may return `None` to omit points belonging to those groups when retained inputs are unavailable. The callback must propagate every incomplete rebuild. Failed candidates stay unselected, inline retries build a fresh candidate, and originals remain available without their source files. Inventory and cleanup code must distinguish active generations from preserved and incomplete collections, and report canonical source counts separately from derived fragment counts.
 
-Generation metadata and the source lineage are retained in point ID `0`. Ordinary collection metadata updates preserve the identity marker. Collection generations and their retained data are never deleted automatically. Restore a historical corpus only after stopping writers and selecting a compatible embedding identity; simply reverting model configuration rebuilds from the current corpus. Local file locks coordinate upgraded clients sharing a cache directory, not legacy binaries or uncoordinated writers on other hosts.
+Generation metadata and the source lineage are retained in point ID `0`. Ordinary collection metadata updates preserve the identity marker. Collection generations and their retained data are never deleted automatically. Restore a historical corpus only after stopping writers and selecting a compatible embedding identity; simply reverting model configuration is refused; use `vector-core-embed rollback`. Local file locks coordinate upgraded clients sharing a cache directory, not legacy binaries or uncoordinated writers on other hosts.
+
+### Switching embedding models
+
+`vector-core-embed` migrates an index before its servers switch:
+
+```bash
+vector-core-embed plan my_collection --profile large     # what would be embedded
+vector-core-embed migrate my_collection --profile large  # build, catch up and publish
+vector-core-embed profile use large                      # then restart the servers
+vector-core-embed status                                 # list generations
+```
+
+The build does not block readers or writers; writers wait only for the final catch-up. An interrupted build resumes on the next `migrate`. Publishing makes running clients of the old model fail closed, so restart them promptly. To prepare ahead of time, use `--build-only` and publish later. An index whose points must be rebuilt by its server's `finalize_candidate` callback must be migrated by that server if `plan` reports missing text.
+
+```bash
+vector-core-embed rollback my_collection --profile small  # return to the previous generation
+vector-core-embed prune                                   # dry run; --apply deletes
+vector-core-embed cache purge --namespace small-v1        # dry run; --apply deletes
+```
+
+Rollback embeds only points added or changed since the migration and needs no profile if there are none. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration. Every command accepts `--json`.
 
 ### Sparse index recovery
 

@@ -11,6 +11,7 @@ from vector_core.embeddings.client import (
     SyncEmbeddingClient,
 )
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
 from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
 from vector_core.embeddings.tokenization import (
@@ -29,6 +30,7 @@ __all__ = [
     "SyncEmbeddingClient",
     "EmbeddingServiceError",
     "EmbeddingCache",
+    "EmbeddingIdentity",
     "GlobalRequestLimiter",
     "SparseVectorizer",
     "SparseVector",

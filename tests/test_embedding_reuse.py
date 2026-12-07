@@ -66,7 +66,8 @@ def test_bulk_cache_uses_float32_and_rejects_corruption(tmp_path: Path) -> None:
     ).fetchall()
     assert rows == [("a", "blob", 8), ("b", "blob", 8)]
     conn.execute(
-        "INSERT INTO embedding_cache_v2 VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO embedding_cache_v2 (cache_key, embedding, dim, created_at, accessed_at) "
+        "VALUES (?, ?, ?, ?, ?)",
         ("bad", struct.pack("<2f", float("nan"), 1.0), 2, "now", "now"),
     )
     conn.commit()
@@ -381,7 +382,8 @@ def test_cache_namespaces_do_not_split_backend_limiter_scope(tmp_path: Path) -> 
         limiter_dir=tmp_path,
     )
     first.dim = 2
-    assert first._persistent_cache_key("text") != other_endpoint._persistent_cache_key("text")
+    # The namespace identifies the deployment, so moving it keeps cached vectors.
+    assert first._persistent_cache_key("text") == other_endpoint._persistent_cache_key("text")
 
 
 def test_limiter_closes_descriptor_on_unexpected_flock_error(

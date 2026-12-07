@@ -108,7 +108,7 @@ async def test_unknown_legacy_rebuild_preserves_points_sparse_and_original(stora
         assert len(after[point_id].vector["dense"]) == 3
     again = await ensure_embedding_collection(storage, "corpus", client, text)
     assert again == generation
-    assert client.embed_all.await_count == 2
+    assert client.embed_all.await_count == 1
 
 
 async def test_model_namespace_and_dimension_changes_create_distinct_spaces(storage):
@@ -134,7 +134,9 @@ async def test_returning_to_old_model_copies_current_generation(storage):
     second = await ensure_embedding_collection(storage, "corpus", embedder(model="B"), text)
     client = await storage.get_client()
     await client.delete(second.physical_name, points_selector=[1], wait=True)
-    third = await ensure_embedding_collection(storage, "corpus", embedder(model="A"), text)
+    third = await ensure_embedding_collection(
+        storage, "corpus", embedder(model="A"), text, allow_rollback=True
+    )
     assert third.physical_name != first.physical_name
     assert set(await records(storage, third.physical_name)) == {0, 2}
     assert set(await records(storage, first.physical_name)) == {0, 1, 2}
@@ -145,7 +147,7 @@ async def test_failure_never_publishes_partial_generation_and_retry_is_clean(sto
     before = await records(storage, "corpus")
     client = embedder()
     client.embed_all.side_effect = [
-        [[1.0, 0.0, 0.0]],
+        [[1.0, 0.0, 0.0]] * 8,
         EmbeddingServiceError("offline"),
     ]
     with pytest.raises(EmbeddingMigrationError, match="offline"):
@@ -214,7 +216,7 @@ async def test_concurrent_clients_share_one_completed_build(storage):
         ensure_embedding_collection(storage, "corpus", second, text),
     )
     assert generations[0].physical_name == generations[1].physical_name
-    assert first.embed_all.await_count + second.embed_all.await_count == 2
+    assert first.embed_all.await_count + second.embed_all.await_count == 1
 
 
 async def test_finalizer_metadata_survives_ready_transition(storage):
@@ -244,7 +246,9 @@ async def test_same_identity_client_rebinds_to_current_generation(storage):
     first_client = embedder(model="A")
     first = await ensure_embedding_collection(storage, "corpus", first_client, text)
     await ensure_embedding_collection(storage, "corpus", embedder(model="B"), text)
-    current = await ensure_embedding_collection(storage, "corpus", embedder(model="A"), text)
+    current = await ensure_embedding_collection(
+        storage, "corpus", embedder(model="A"), text, allow_rollback=True
+    )
     rebound = await ensure_embedding_collection(storage, "corpus", first_client, text)
     assert rebound.physical_name == current.physical_name != first.physical_name
 
@@ -546,7 +550,7 @@ async def test_bound_client_resolves_while_another_process_holds_the_lock(
         assert await asyncio.wait_for(process.wait(), timeout=60) == 0
 
 
-async def test_unbound_client_takes_the_lock_and_binds_as_before(storage, lock_entries):
+async def test_unbound_client_binds_without_the_lock(storage, lock_entries):
     await seed(storage)
     generation = await ensure_embedding_collection(storage, "corpus", embedder(), text)
     client = embedder()
@@ -557,9 +561,9 @@ async def test_unbound_client_takes_the_lock_and_binds_as_before(storage, lock_e
     assert bound == CollectionGeneration(
         "corpus", generation.physical_name, generation.identity, False
     )
-    assert lock_entries == ["corpus"]
+    assert lock_entries == []
     assert await ensure_embedding_collection(storage, "corpus", client, text) == bound
-    assert lock_entries == ["corpus"]
+    assert lock_entries == []
 
 
 async def test_unresolved_identity_takes_the_lock_without_probing(storage, lock_entries):
@@ -620,7 +624,9 @@ async def test_superseded_binding_takes_the_lock_and_fails_closed_or_rebinds(sto
     with pytest.raises(EmbeddingMigrationError, match="superseded"):
         await ensure_embedding_collection(storage, "corpus", client, text)
     assert lock_entries == ["corpus"]
-    current = await ensure_embedding_collection(storage, "corpus", embedder(model="A"), text)
+    current = await ensure_embedding_collection(
+        storage, "corpus", embedder(model="A"), text, allow_rollback=True
+    )
     assert await current_embedding_binding(storage, "corpus", client) is None
     lock_entries.clear()
     rebound = await ensure_embedding_collection(storage, "corpus", client, text)

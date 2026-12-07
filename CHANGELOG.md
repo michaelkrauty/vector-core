@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.13.0] - 2026-12-07
+
+Upgrade and restart every process sharing an index together. Older releases lack the new migration guards and can re-embed an upgraded index.
+
+### Added
+
+- Shared embedding profiles in `embedding.toml`, with an `active` default and per-server overrides in `[servers]`. Environment variables take precedence unless a profile is passed explicitly in code or with `--profile`, and a warning is logged when `VECTOR_EMBEDDING_MODEL` disables the selected profile. `VECTOR_EMBEDDING_CONFIG` moves or disables the file, `VECTOR_EMBEDDING_PROFILE_NAME` selects a profile, and `VectorCoreSettings.for_service()` and `EmbeddingClient.from_settings()` build settings and clients from one.
+- The `vector-core-embed` command lists and selects profiles, shows generations, plans and runs migrations, rolls back, prunes old generations, and inspects or purges the embedding cache. Pruning and purging are dry runs unless `--apply` is given.
+- `run_embedding_migration` builds a new generation without the collection lock, then takes the lock to copy what changed and publish. Interrupted builds resume. `plan_embedding_migration` reports what a migration would do without writing anything.
+- `rollback_embedding_migration` publishes a retained generation again. It embeds only points added or changed since cutover, and needs no embedding backend if there are none.
+- `list_embedding_generations` and `prune_embedding_generations` inventory and delete generations. Pruning never deletes an active generation and keeps the newest retained one by default.
+- `VECTOR_EMBEDDING_AUTO_MIGRATE` (`always`, `auto` or `never`) and `VECTOR_EMBEDDING_INLINE_MIGRATION_MAX_POINTS` control whether binding a client may re-embed an existing index. The default, `always`, is the previous behavior. Clients built with `EmbeddingClient.from_settings()` use the policy of their own settings.
+- Embedding requests can carry a bearer token, a per-role `instruction`, and `dimensions`, and inputs can have per-role suffixes. `EmbeddingClient.discover_model_info()` reports the models a backend serves.
+- Cached embeddings record their namespace. `EmbeddingCache.stats()` counts entries by namespace, and `delete_by_namespace()` and `clear_all()` delete them.
+
+### Changed
+
+- With `cache_namespace` set, changing only the endpoint or its credentials no longer re-embeds an index; without it, the endpoint stays part of `document_fingerprint`, as nothing else tells two deployments apart. Bearer API keys are never part of the identity. Changing only query formatting or the tokenizer library version no longer re-embeds an index. Generations are matched by `EmbeddingIdentity.document_fingerprint`, which covers only what affects stored document vectors.
+- Embedding cache keys no longer include the endpoint, so moving a backend keeps its cache. Upgrading from 1.12.x causes a one-time persistent embedding cache miss, because the new document-space key does not match earlier entries.
+- A client's first read no longer waits for the collection lock when the active generation already holds its embedding space.
+- Migrations embed several sources per request and skip the fragment scroll for sources with a single fragment.
+- HTTP 429 is retried, and a numeric `Retry-After` is honored up to one minute on retryable responses.
+- An embedding base URL may end in `/v1`.
+
+### Fixed
+
+- Two servers configured with different models no longer re-embed a shared index back and forth. Returning to a model the index has already left is refused unless requested explicitly.
+- A published index whose alias is missing raises an error instead of falling back to the stale legacy collection or creating an empty index, and a manifest from a newer release is no longer treated as unmanaged.
+- `FactIndexer.index_all(force=True)` no longer deletes every fact point before embedding, so a backend outage cannot empty the index. Stale facts are deleted after the pass, and stored points with malformed markers are replaced.
+- Fact reads by an already-bound client no longer wait for the collection lock.
+
 ## [1.12.1] - 2026-11-02
 
 ### Fixed

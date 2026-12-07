@@ -74,7 +74,7 @@ async def test_two_generations_restore_content_reference_without_domain_resolver
     first = await migration.ensure_embedding_collection(storage, "corpus", first_embedder, resolver)
     first_records = await records(storage, first.physical_name)
     assert resolver.await_count == len(original)
-    assert [call.args[0][0] for call in first_embedder.embed_all.await_args_list] == [
+    assert first_embedder.embed_all.await_args.args[0] == [
         before[key].payload["content"] for key in before
     ]
     for point_id, source in before.items():
@@ -107,7 +107,7 @@ async def test_two_generations_restore_content_reference_without_domain_resolver
     for point_id in before:
         assert after[point_id].payload == first_records[point_id].payload
         assert after[point_id].vector["sparse"] == before[point_id].vector["sparse"]
-    assert [call.args[0][0] for call in second_embedder.embed_all.await_args_list] == [
+    assert second_embedder.embed_all.await_args.args[0] == [
         before[key].payload["content"] for key in before
     ]
     assert await records(storage, "corpus") == before

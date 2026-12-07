@@ -36,6 +36,11 @@ class EmbeddingIdentity:
     input_encoding: str = "text"
     tokenizer_implementation: str | None = None
     tokenizer_version: str | None = None
+    query_suffix: str = ""
+    document_suffix: str = ""
+    query_request_instruction: str | None = None
+    document_request_instruction: str | None = None
+    dimensions_param: int | None = None
 
     def __post_init__(self) -> None:  # noqa: PLR0912 - validate persisted identity at the boundary
         if not isinstance(self.model, str) or not isinstance(self.endpoint, str):
@@ -58,6 +63,15 @@ class EmbeddingIdentity:
             raise ValueError("Unknown embedding formatting profile")
         if not isinstance(self.query_prefix, str) or not isinstance(self.document_prefix, str):
             raise ValueError("Embedding identity prefixes must be strings")
+        if not isinstance(self.query_suffix, str) or not isinstance(self.document_suffix, str):
+            raise ValueError("Embedding identity suffixes must be strings")
+        for instruction in (self.query_request_instruction, self.document_request_instruction):
+            if instruction is not None and not isinstance(instruction, str):
+                raise ValueError("Embedding request instructions must be strings or None")
+        if self.dimensions_param is not None and (
+            type(self.dimensions_param) is not int or self.dimensions_param <= 0
+        ):
+            raise ValueError("Embedding dimensions parameter must be a positive integer")
         if type(self.max_input_bytes) is not int or self.max_input_bytes < 0:
             raise ValueError("Embedding identity requires a non-negative byte limit")
         if self.max_input_tokens is not None and (
@@ -110,6 +124,34 @@ class EmbeddingIdentity:
         if self.input_encoding == "text":
             for field in ("input_encoding", "tokenizer_implementation", "tokenizer_version"):
                 value.pop(field)
+        # Likewise for identities that predate these options.
+        for field, default in (
+            ("query_suffix", ""),
+            ("document_suffix", ""),
+            ("query_request_instruction", None),
+            ("document_request_instruction", None),
+            ("dimensions_param", None),
+        ):
+            if value[field] == default:
+                value.pop(field)
+        return value
+
+    def document_identity_dict(self) -> dict[str, Any]:
+        """Return only the fields that affect stored document vectors."""
+        value = self.to_dict()
+        for field in (
+            "query_prefix",
+            "query_suffix",
+            "query_request_instruction",
+            "profile",
+            "tokenizer_implementation",
+            "tokenizer_version",
+        ):
+            value.pop(field, None)
+        # Without a namespace, only the endpoint tells two deployments apart.
+        if self.namespace is not None:
+            value.pop("endpoint")
+            value.pop("endpoint_auth_fingerprint", None)
         return value
 
     @classmethod
@@ -118,5 +160,21 @@ class EmbeddingIdentity:
 
     @property
     def fingerprint(self) -> str:
-        encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return self._digest(self.to_dict())
+
+    @property
+    def document_fingerprint(self) -> str:
+        """Identify the stored document vectors, whatever formats or serves queries."""
+        return self._digest(self.document_identity_dict())
+
+    def matches_document_space(self, other: "EmbeddingIdentity") -> bool:
+        """Whether document vectors stored under either identity are interchangeable."""
+        return (
+            self.fingerprint == other.fingerprint
+            or self.document_fingerprint == other.document_fingerprint
+        )
+
+    @staticmethod
+    def _digest(value: dict[str, Any]) -> str:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()

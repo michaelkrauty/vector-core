@@ -1,6 +1,6 @@
 [project]
 name = "vector-core"
-version = "1.12.1"
+version = "1.13.0"
 description = "Shared vector search infrastructure for MCP servers"
 readme = "README.md"
 license = "Apache-2.0"
@@ -19,6 +19,9 @@ dependencies = [
 
 [project.optional-dependencies]
 tokenizer = ["tokenizers>=0.21,<1"]
+
+[project.scripts]
+vector-core-embed = "vector_core.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/michaelkrauty/vector-core"
