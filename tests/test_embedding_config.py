@@ -275,3 +275,21 @@ def test_selection_writes_through_a_symlink(config: Path, tmp_path: Path) -> Non
     set_active_profile("large", path=link)
     assert link.is_symlink()
     assert 'active = "large"' in config.read_text()
+
+
+def test_selection_rejects_invalid_profile_values_without_writing(config: Path) -> None:
+    text = (
+        'active = "good"\n\n'
+        "[profiles.good]\n"
+        'model = "model-a"\n\n'
+        "[profiles.broken]\n"
+        'model = "model-b"\n'
+        'auto_migrate = "sometimes"\n'
+    )
+    config.write_text(text)
+    with pytest.raises(ValueError, match="profile 'broken'"):
+        set_active_profile("broken", path=config)
+    assert config.read_text() == text
+    with pytest.raises(ValueError, match="profile 'broken'"):
+        set_active_profile("broken", service_name="mcp-docs", path=config)
+    assert config.read_text() == text

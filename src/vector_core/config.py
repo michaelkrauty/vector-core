@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 _PROFILE_KEYS = (
     "url",
     "model",
@@ -154,12 +156,27 @@ def set_active_profile(
     resolve_profile_name(config, profile_name=profile_name)
     if profile_name not in config.profiles:
         raise ValueError("An embedding profile name is required")
-    selected_profile_kwargs(config, profile_name)
+    kwargs = selected_profile_kwargs(config, profile_name)
+    _validate_profile_settings(kwargs, config.path, profile_name)
     if service_name is None:
         _update(path, None, "active", profile_name)
     else:
         _update(path, "servers", service_name, profile_name)
     return path
+
+
+def _validate_profile_settings(
+    kwargs: Mapping[str, Any], path: Path, name: str
+) -> None:
+    """Validate translated profile values against VectorCoreSettings."""
+    from vector_core.settings import VectorCoreSettings  # noqa: PLC0415
+
+    try:
+        VectorCoreSettings.model_validate(dict(kwargs))
+    except ValidationError as error:
+        raise ValueError(
+            f"Invalid embedding config {path}: profile {name!r}: {error}"
+        ) from error
 
 
 def clear_server_override(service_name: str, *, path: Path | None = None) -> Path:

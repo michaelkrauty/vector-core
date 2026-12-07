@@ -318,11 +318,15 @@ class FactIndexer:
                 to_index.append((fact, tokens))
         total_facts = len(fact_ids)
 
-        # With facts to index, each write below replaces its own points and stale
-        # facts are removed after the pass, so an embedding outage cannot empty
-        # the index. With none, a force rebuild has only stale points to clear.
-        if force and not fact_ids:
-            await self._delete_all_fact_points(collection)
+        # Remove facts already deleted from the store before registering the
+        # vocabulary or indexing. Live facts keep their stored points until
+        # their own replacement write lands, so an embedding outage cannot empty
+        # the index and an aborted rebuild cannot leave stale points uncounted.
+        if force:
+            if not fact_ids:
+                await self._delete_all_fact_points(collection)
+            else:
+                await self._delete_stale_facts(collection, fact_ids)
 
         # Register the facts vocabulary from the complete corpus. This runs even
         # for an empty corpus, so deleting the last fact clears the stale facts
@@ -387,9 +391,6 @@ class FactIndexer:
                     )
         finally:
             await self._retire_unwritten(collection, unwritten, None if force else stored)
-
-        if force:
-            await self._delete_stale_facts(collection, fact_ids)
 
         logger.info(f"Indexed {indexed_count}/{len(to_index)} facts")
 

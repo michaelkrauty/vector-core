@@ -983,6 +983,25 @@ class TestForceRebuild:
         await live.index_all(force=True)
         assert await client.retrieve(target, [123]) == []
 
+    async def test_aborted_force_rebuild_keeps_vocab_aligned_after_deleted_fact(
+        self, live, store, vocab, monkeypatch
+    ):
+        kept, removed = _make_facts(store, 2)
+        await live.index_all(force=True)
+        store.delete(removed.id)
+
+        monkeypatch.setattr(
+            live,
+            "_index_fact",
+            AsyncMock(side_effect=QdrantConnectionError("storage down mid-rebuild")),
+        )
+        with pytest.raises(QdrantConnectionError):
+            await live.index_all(force=True)
+
+        assert await _fact_points(live, removed.id) == []
+        assert len(await _fact_points(live, kept.id)) == 1
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
 
 async def test_bound_read_does_not_wait_for_the_collection_lock(live):
     first = await live._read_generation()
