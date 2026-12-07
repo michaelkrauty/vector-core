@@ -1,17 +1,83 @@
 """Centralized settings for vector-core using pydantic-settings."""
 
+import logging
+import os
 import warnings
+from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
-from pydantic import ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import (
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from vector_core.config import (
+    load_embedding_config,
+    resolve_profile_name,
+    selected_profile_kwargs,
+)
+
+logger = logging.getLogger(__name__)
+
+# Carries the loaded profile's name from the source to the model's private state.
+_ACTIVE_PROFILE_KEY = "_active_embedding_profile"
+
+
+class _EmbeddingProfileSource(PydanticBaseSettingsSource):
+    """Settings from the embedding profile selected in the shared config file."""
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False  # Unused: __call__ produces every value at once.
+
+    def __call__(self) -> dict[str, Any]:
+        config = load_embedding_config()
+        if config is None:
+            return {}
+        # current_state holds the values of every higher-priority source.
+        explicit_name = self.current_state.get("embedding_profile_name") or os.environ.get(
+            "VECTOR_EMBEDDING_PROFILE_NAME"
+        )
+        name = resolve_profile_name(
+            config,
+            service_name=getattr(self.settings_cls, "embedding_service_name", None),
+            profile_name=explicit_name,
+        )
+        if name is None:
+            return {}
+        values = selected_profile_kwargs(config, name)
+        # A different explicit model must not inherit this profile's tokenizer,
+        # dimension or input encoding.
+        model = self.current_state.get("embedding_model") or os.environ.get(
+            "VECTOR_EMBEDDING_MODEL"
+        )
+        if model and not explicit_name and model != values.get("embedding_model"):
+            if model == os.environ.get("VECTOR_EMBEDDING_MODEL"):
+                logger.warning(
+                    "VECTOR_EMBEDDING_MODEL=%r differs from the model of embedding profile %r, "
+                    "so the profile is ignored",
+                    model,
+                    name,
+                )
+            return {}
+        return {**values, _ACTIVE_PROFILE_KEY: name}
 
 
 class VectorCoreSettings(BaseSettings):
     """Base settings for vector-core. Extend for domain-specific settings."""
 
     model_config = SettingsConfigDict(env_prefix="VECTOR_")
+
+    # Key of this server's override in the profile config's [servers] table.
+    embedding_service_name: ClassVar[str | None] = None
+    _active_embedding_profile: str | None = PrivateAttr(default=None)
 
     # Qdrant
     qdrant_url: str = "http://localhost:6333"
@@ -52,6 +118,18 @@ class VectorCoreSettings(BaseSettings):
     # Cross-process backend request capacity. 0 disables global coordination.
     # Waiting query requests are served before document requests.
     embedding_global_concurrency: int = 0
+    # Select a named profile from the config file, overriding its own selection.
+    embedding_profile_name: str | None = None
+    embedding_query_suffix: str | None = None
+    embedding_document_suffix: str | None = None
+    # Sent as the request body's "instruction" for backends that format inputs.
+    embedding_query_request_instruction: str | None = None
+    embedding_document_request_instruction: str | None = None
+    # Sent as the request body's "dimensions" for backends that can shorten vectors.
+    embedding_dimensions_param: int | None = None
+    embedding_api_key: str | None = Field(default=None, repr=False)
+    embedding_auto_migrate: Literal["always", "auto", "never"] = "always"
+    embedding_inline_migration_max_points: int = 500
 
     # Cache (reconstructible data)
     cache_dir: Path = Path.home() / ".cache" / "vector-core"
@@ -100,13 +178,63 @@ class VectorCoreSettings(BaseSettings):
     # Keeps circuit open for this many seconds before allowing retry
     circuit_breaker_reset_seconds: float = 60.0
 
+    @property
+    def active_embedding_profile(self) -> str | None:
+        """Name of the profile loaded from the config file, if any."""
+        return self._active_embedding_profile
+
+    @classmethod
+    def for_service(
+        cls, service_name: str | None = None, *, profile_name: str | None = None
+    ) -> "VectorCoreSettings":
+        """Build settings with a server's profile override and an optional explicit profile.
+
+        An explicit profile's values outrank environment variables.
+        """
+        scoped = cls
+        if service_name is not None:
+            scoped = type(
+                cls.__name__,
+                (cls,),
+                {"__module__": cls.__module__, "embedding_service_name": service_name},
+            )
+        return scoped() if profile_name is None else scoped(embedding_profile_name=profile_name)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        profile = _EmbeddingProfileSource(settings_cls)
+        # A profile chosen in code outranks the ambient environment.
+        if init_settings().get("embedding_profile_name"):
+            return init_settings, profile, env_settings, dotenv_settings, file_secret_settings
+        return init_settings, env_settings, dotenv_settings, profile, file_secret_settings
+
     # --- Validators ---
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def record_active_profile(cls, data: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        name = None
+        if isinstance(data, Mapping) and _ACTIVE_PROFILE_KEY in data:
+            data = dict(data)
+            name = data.pop(_ACTIVE_PROFILE_KEY)
+        instance = handler(data)
+        if name is not None:
+            instance._active_embedding_profile = name
+        return instance
 
     @field_validator(
         "embedding_max_input_bytes",
         "embedding_max_input_tokens",
         "embedding_max_text_chars",
         "embedding_max_request_bytes",
+        "embedding_dimensions_param",
     )
     @classmethod
     def validate_optional_input_limit(cls, v: int | None, info: ValidationInfo) -> int | None:
@@ -137,7 +265,12 @@ class VectorCoreSettings(BaseSettings):
             raise ValueError(f"{info.field_name} must be positive, got {v}")
         return v
 
-    @field_validator("embedding_global_concurrency", "embedding_reserved_tokens", mode="after")
+    @field_validator(
+        "embedding_global_concurrency",
+        "embedding_reserved_tokens",
+        "embedding_inline_migration_max_points",
+        mode="after",
+    )
     @classmethod
     def validate_non_negative_int(cls, v: int) -> int:
         """Validate integer settings where zero explicitly disables a feature."""
@@ -193,6 +326,16 @@ class VectorCoreSettings(BaseSettings):
 settings = VectorCoreSettings()
 
 
+@cache
+def _service_settings(service_name: str) -> VectorCoreSettings:
+    return VectorCoreSettings.for_service(service_name)
+
+
+def clear_service_settings_cache() -> None:
+    """Make service-scoped settings reread the environment and profile file."""
+    _service_settings.cache_clear()
+
+
 class VectorCoreSettingsMixin:
     """
     Mixin providing automatic delegation to VectorCoreSettings.
@@ -215,6 +358,9 @@ class VectorCoreSettingsMixin:
     - Server-specific settings take precedence (defined on the class itself)
     - IDE autocomplete may be limited; use type stubs if needed
     """
+
+    # Set to read vector-core settings with this server's embedding profile override.
+    embedding_service_name: ClassVar[str | None] = None
 
     # Properties to delegate to vector-core settings
     # Subclasses can extend this set if needed
@@ -245,6 +391,16 @@ class VectorCoreSettingsMixin:
             "embedding_max_request_bytes",
             "embedding_cache_namespace",
             "embedding_global_concurrency",
+            "embedding_profile_name",
+            "embedding_query_suffix",
+            "embedding_document_suffix",
+            "embedding_query_request_instruction",
+            "embedding_document_request_instruction",
+            "embedding_dimensions_param",
+            "embedding_api_key",
+            "embedding_auto_migrate",
+            "embedding_inline_migration_max_points",
+            "active_embedding_profile",
             # Cache
             "cache_dir",
             "cache_max_size_gb",
@@ -278,5 +434,6 @@ class VectorCoreSettingsMixin:
     def __getattr__(self, name: str) -> Any:
         """Delegate attribute access to vector-core settings for known properties."""
         if name in self._delegated_properties:
-            return getattr(settings, name)
+            service = self.embedding_service_name
+            return getattr(settings if service is None else _service_settings(service), name)
         raise AttributeError(f"'{type(self).__name__}' has no attribute '{name}'")

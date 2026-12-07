@@ -165,7 +165,9 @@ async def test_A_B_A_regenerates_only_canonical_source_and_keeps_every_old_gener
     snapshots = []
     for model, budget in (("A", 40), ("B", 65), ("A", 40)):
         client = embedder(model, budget)
-        generation = await migration.ensure_embedding_collection(storage, "corpus", client, resolve)
+        generation = await migration.ensure_embedding_collection(
+            storage, "corpus", client, resolve, allow_rollback=True
+        )
         current = await all_points(storage, generation.physical_name)
         group = [point for point in current.values() if point.id != 0]
         assert len(group) == len(client.split_text(raw))

@@ -13,17 +13,21 @@ writers on other machines do not participate in this local locking protocol.
 
 import asyncio
 import hashlib
+import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any, cast
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from itertools import islice
+from pathlib import Path
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from qdrant_client.http.exceptions import ResponseHandlingException
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import (
     CreateAlias,
     CreateAliasOperation,
@@ -31,7 +35,11 @@ from qdrant_client.models import (
     DeleteAliasOperation,
     FieldCondition,
     Filter,
+    FilterSelector,
+    HasIdCondition,
+    MatchAny,
     MatchValue,
+    PayloadSchemaType,
     PointsList,
     PointStruct,
     Range,
@@ -39,7 +47,7 @@ from qdrant_client.models import (
     WriteOrdering,
 )
 
-from vector_core.embeddings.client import EmbeddingClient
+from vector_core.embeddings.client import EmbeddingClient, EmbeddingSpan
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.settings import settings
 from vector_core.storage.embedding_fragments import (
@@ -56,11 +64,18 @@ from vector_core.storage.embedding_sources import stored_embedding_text
 from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage
 from vector_core.utils.locking import async_file_lock
 
+logger = logging.getLogger(__name__)
+
 EMBEDDING_TEXT_KEY = "embedding_text"
 EMBEDDING_TEXT_FIELD_KEY = "embedding_text_field"
 GENERATION_METADATA_KEY = "embedding_generation"
 _MAX_UPSERT_BYTES = 30 * 1024 * 1024
+# Bounds the source text one copy window expands into fragments.
+_MAX_WINDOW_CHARS = 8 * 1024 * 1024
+_MANIFEST_SCHEMA = 2
+_MAX_SUPERSEDED = 32
 TextResolver = Callable[[dict[str, Any]], Awaitable[str | None]]
+AutoMigrate = Literal["always", "auto", "never"]
 CandidateFinalizer = Callable[[str], Awaitable[None]]
 
 
@@ -74,6 +89,82 @@ class CollectionGeneration:
     physical_name: str
     identity: EmbeddingIdentity
     migrated: bool
+
+
+@dataclass(frozen=True)
+class MigrationPlan:
+    """What a migration would do, from a read-only inspection."""
+
+    logical_name: str
+    source_collection: str | None
+    source_identity: EmbeddingIdentity | None
+    target_identity: EmbeddingIdentity
+    needs_migration: bool
+    total_sources: int
+    total_chars: int
+    missing_sources: int
+    resumable_collection: str | None
+    resumable_sources: int
+    reverts_superseded: bool
+    model_info: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class MigrationProgress:
+    logical_name: str
+    target_collection: str
+    stage: Literal["build", "catch_up"]
+    copied_sources: int
+    total_sources: int
+
+
+ProgressCallback = Callable[[MigrationProgress], None]
+
+
+@dataclass(frozen=True)
+class MigrationResult:
+    """The outcome of a migration or rollback; counts are canonical source points."""
+
+    logical_name: str
+    source_collection: str | None
+    target_collection: str
+    identity: EmbeddingIdentity
+    state: Literal["unchanged", "built", "published"]
+    epoch: int
+    embedded_sources: int = 0
+    reused_sources: int = 0
+    deleted_sources: int = 0
+
+
+@dataclass(frozen=True)
+class GenerationInfo:
+    """One physical generation. ``identity`` is None when its manifest is not understood."""
+
+    collection: str
+    logical_name: str
+    state: str
+    active: bool
+    identity: EmbeddingIdentity | None
+    points: int
+    epoch: int
+    source_collection: str | None
+    previous_collection: str | None
+    copied_sources: int
+    total_sources: int
+    updated_at: str | None
+
+
+@dataclass(frozen=True)
+class _Manifest:
+    logical_name: str | None
+    identity: EmbeddingIdentity
+    state: str | None
+    source: str | None
+    epoch: int
+    previous_collection: str | None
+    superseded: tuple[str, ...]
+    copied_sources: int
+    total_sources: int
 
 
 _bindings: WeakKeyDictionary[EmbeddingClient, dict[tuple[str, str], CollectionGeneration]] = (
@@ -96,12 +187,20 @@ def _storage_scope(url: str) -> str:
     return f"{scheme}://{host}:{port}{parsed.path.rstrip('/')}"
 
 
+def _lock_dir() -> Path:
+    return settings.cache_dir / "embedding-migration-locks"
+
+
+def _lock_scope(storage: QdrantStorage, logical_name: str) -> str:
+    return hashlib.sha256(f"{_storage_scope(storage.url)}\0{logical_name}".encode()).hexdigest()
+
+
 @asynccontextmanager
 async def embedding_collection_lock(
     storage: QdrantStorage, logical_name: str
 ) -> AsyncIterator[None]:
     """Serialize migration and complete write operations for a logical index."""
-    scope = hashlib.sha256(f"{_storage_scope(storage.url)}\0{logical_name}".encode()).hexdigest()
+    scope = _lock_scope(storage, logical_name)
     owner = (asyncio.current_task(), scope)
     if owner in _held_locks.get():
         yield
@@ -109,7 +208,7 @@ async def embedding_collection_lock(
     async with async_file_lock(
         scope,
         timeout=max(settings.file_lock_timeout, 3600.0),
-        lock_dir=settings.cache_dir / "embedding-migration-locks",
+        lock_dir=_lock_dir(),
     ):
         token = _held_locks.set((*_held_locks.get(), owner))
         try:
@@ -118,24 +217,100 @@ async def embedding_collection_lock(
             _held_locks.reset(token)
 
 
-async def active_embedding_collection(storage: QdrantStorage, logical_name: str) -> str | None:
-    """Read the discovery pointer, falling back to an untouched legacy collection."""
-    client = await storage.get_client()
-    aliases = await client.get_aliases()
-    for alias in aliases.aliases:
+def _raw_manifest(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    manifest = (metadata or {}).get(GENERATION_METADATA_KEY)
+    return manifest if isinstance(manifest, dict) else None
+
+
+def _is_not_found(error: Exception) -> bool:
+    """Whether Qdrant, remote or in memory, reported a missing collection."""
+    if isinstance(error, UnexpectedResponse):
+        return error.status_code == 404
+    return isinstance(error, ValueError) and "not found" in str(error)
+
+
+async def _active_alias(client: Any, logical_name: str) -> str | None:
+    for alias in (await client.get_aliases()).aliases:
         if alias.alias_name == _alias_name(logical_name):
-            return alias.collection_name
+            return cast(str, alias.collection_name)
+    return None
+
+
+async def active_embedding_collection(storage: QdrantStorage, logical_name: str) -> str | None:
+    """Read the discovery pointer, falling back to an untouched legacy collection.
+
+    Raises when a generation was published but its pointer is gone, as any
+    legacy collection is then stale and a new index would be empty.
+    """
+    client = await storage.get_client()
+    if active := await _active_alias(client, logical_name):
+        return active
+    for name in await storage.list_collections(prefix="vcgen_"):
+        try:
+            manifest = _raw_manifest(await storage.get_metadata(name))
+        except Exception as error:
+            if _is_not_found(error):  # Deleted since it was listed.
+                continue
+            raise
+        # A schema 2 generation that is ready but not yet published has no alias
+        # because it is being cut over, or because its cutover failed.
+        if (
+            manifest is not None
+            and manifest.get("logical_name") == logical_name
+            and manifest.get("state") == "ready"
+            and manifest.get("published", manifest.get("schema") in (None, 1))
+        ):
+            # It may have been published since the first look.
+            if active := await _active_alias(client, logical_name):
+                return active
+            raise EmbeddingMigrationError(
+                f"Alias {_alias_name(logical_name)!r} is missing, but generation {name!r} exists "
+                f"for {logical_name!r}; refusing to use a stale or empty index instead. "
+                "Restore the alias, or delete the generation to start over."
+            )
     return logical_name if await storage.collection_exists(logical_name) else None
 
 
-def _manifest_identity(metadata: dict[str, Any] | None) -> EmbeddingIdentity | None:
-    manifest = (metadata or {}).get(GENERATION_METADATA_KEY)
-    if not isinstance(manifest, dict) or manifest.get("state") != "ready":
+def _parse_manifest(metadata: dict[str, Any] | None) -> _Manifest | None:
+    """Read a manifest of any known schema; None means there is no usable manifest.
+
+    An unknown schema or identity comes from a newer version. Treating it as
+    unmanaged would migrate a newer index backward, so it raises instead.
+    """
+    manifest = _raw_manifest(metadata)
+    if manifest is None:
         return None
+    schema = manifest.get("schema")
+    if schema is not None and (type(schema) is not int or not 1 <= schema <= _MANIFEST_SCHEMA):
+        raise EmbeddingMigrationError(
+            f"Unknown embedding generation manifest schema {schema!r}; upgrade vector-core"
+        )
     try:
-        return EmbeddingIdentity.from_dict(manifest["identity"])
-    except (KeyError, TypeError, ValueError):
-        return None
+        return _Manifest(
+            logical_name=manifest.get("logical_name"),
+            identity=EmbeddingIdentity.from_dict(manifest["identity"]),
+            state=manifest.get("state"),
+            source=manifest.get("source"),
+            epoch=int(manifest.get("epoch", 1)),
+            previous_collection=manifest.get("previous_collection"),
+            superseded=tuple(manifest.get("superseded_fingerprints", ())),
+            copied_sources=int(manifest.get("copied_sources", 0)),
+            total_sources=int(manifest.get("total_sources", 0)),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        if schema is None:
+            return None
+        raise EmbeddingMigrationError(
+            f"Unrecognized embedding generation manifest: {error}"
+        ) from error
+
+
+def _is_ready(manifest: _Manifest | None, identity: EmbeddingIdentity) -> bool:
+    return (
+        manifest is not None
+        and manifest.state == "ready"
+        and manifest.identity.matches_document_space(identity)
+    )
 
 
 async def _verify_generation(storage: QdrantStorage, generation: CollectionGeneration) -> None:
@@ -147,14 +322,30 @@ async def _verify_generation(storage: QdrantStorage, generation: CollectionGener
         raise EmbeddingMigrationError(
             "Collection generation has an incompatible dense vector schema"
         )
-    metadata = await storage.get_metadata(generation.physical_name)
-    manifest = (metadata or {}).get(GENERATION_METADATA_KEY)
+    manifest = _parse_manifest(await storage.get_metadata(generation.physical_name))
     if (
-        _manifest_identity(metadata) != generation.identity
-        or not isinstance(manifest, dict)
-        or manifest.get("logical_name") != generation.logical_name
+        manifest is None
+        or not _is_ready(manifest, generation.identity)
+        or manifest.logical_name != generation.logical_name
     ):
         raise EmbeddingMigrationError("Collection generation is incomplete or has invalid identity")
+
+
+def _cutover_fields(
+    source: str | None, active: _Manifest | None, identity: EmbeddingIdentity
+) -> dict[str, Any]:
+    """Manifest fields of the generation that replaces ``source``."""
+    superseded: list[str] = []
+    if active is not None:
+        superseded = [*active.superseded, active.identity.document_fingerprint]
+        superseded = list(dict.fromkeys(reversed(superseded)))[::-1]  # Keep the latest mention.
+    return {
+        "epoch": (active.epoch if active else 0) + 1,
+        "previous_collection": source,
+        "superseded_fingerprints": [
+            value for value in superseded if value != identity.document_fingerprint
+        ][-_MAX_SUPERSEDED:],
+    }
 
 
 async def _write_manifest(
@@ -163,17 +354,20 @@ async def _write_manifest(
     source: str | None,
     metadata: dict[str, Any],
     state: str,
+    **fields: Any,
 ) -> None:
     client = await storage.get_client()
     payload = dict(metadata)
     payload.update(
         type="__metadata__",
         embedding_generation={
-            "schema": 1,
+            "schema": _MANIFEST_SCHEMA,
             "logical_name": generation.logical_name,
             "identity": generation.identity.to_dict(),
             "source": source,
             "state": state,
+            "updated_at": datetime.now(UTC).isoformat(),
+            **fields,
         },
     )
     await client.upsert(
@@ -193,91 +387,407 @@ async def _write_manifest(
     )
 
 
-async def _copy_points(  # noqa: PLR0912 - source-preserving migration rejects ambiguous lineage
+async def _update_manifest(storage: QdrantStorage, collection: str, **fields: Any) -> None:
+    manifest = _raw_manifest(await storage.get_metadata(collection))
+    if manifest is None:
+        raise EmbeddingMigrationError("Collection generation has no manifest")
+    client = await storage.get_client()
+    await client.set_payload(
+        collection,
+        {
+            GENERATION_METADATA_KEY: {
+                **manifest,
+                "updated_at": datetime.now(UTC).isoformat(),
+                **fields,
+            }
+        },
+        points=[0],
+        wait=True,
+        ordering=WriteOrdering.STRONG,
+    )
+
+
+_DERIVED = FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0))
+_METADATA = FieldCondition(key="type", match=MatchValue(value="__metadata__"))
+
+
+async def _count_sources(client: Any, collection: str | None) -> int:
+    if collection is None:
+        return 0
+    result = await client.count(
+        collection, count_filter=Filter(must_not=[_DERIVED, _METADATA]), exact=True
+    )
+    return cast(int, result.count)
+
+
+async def _source_pages(
+    client: Any, collection: str, limit: int, *, with_vectors: bool = True
+) -> AsyncIterator[list[Any]]:
+    """Scroll canonical source points, without derived fragments or metadata."""
+    offset = None
+    while True:
+        records, offset = await client.scroll(
+            collection,
+            limit=limit,
+            offset=offset,
+            scroll_filter=Filter(must_not=[_DERIVED]),
+            with_payload=True,
+            with_vectors=with_vectors,
+        )
+        page = []
+        for record in records:
+            is_metadata = (record.payload or {}).get("type") == "__metadata__"
+            if record.id == 0:
+                if not is_metadata:
+                    raise EmbeddingMigrationError("Reserved point ID 0 contains source data")
+                continue
+            if is_metadata:
+                raise EmbeddingMigrationError("Unexpected metadata point outside reserved ID 0")
+            page.append(record)
+        yield page
+        if offset is None:
+            return
+
+
+class _EmbedderRequiredError(EmbeddingMigrationError):
+    """A copy without an embedder found source points that need embedding."""
+
+
+@dataclass
+class _CopyStats:
+    points: int = 0
+    embedded: int = 0
+    reused: int = 0
+    source_ids: set[int | str] = field(default_factory=set)
+
+
+@dataclass
+class _PendingCopy:
+    record: Any
+    payload: dict[str, Any]
+    text: str
+    sparse: SparseVector | dict[str, Any]
+    replaces: bool
+
+
+@dataclass
+class _WindowEmbedder:
+    """Hand one source's share of an embedded window to fragment_point()."""
+
+    spans: list[EmbeddingSpan]
+    vectors: list[list[float]]
+
+    def split_text(self, text: str, *, role: str) -> list[EmbeddingSpan]:
+        return self.spans
+
+    async def embed_all(self, texts: list[str], *, role: str) -> list[list[float]]:
+        return self.vectors
+
+
+def _sparse_values(vector: Any) -> dict[int, float] | None:
+    sparse = vector.get("sparse") if isinstance(vector, dict) else None
+    if isinstance(sparse, dict):
+        sparse = SparseVector.model_validate(sparse)
+    if not isinstance(sparse, SparseVector):
+        return None
+    return dict(zip(sparse.indices, sparse.values, strict=True))
+
+
+def _same_source(payload: dict[str, Any], existing: dict[str, Any]) -> bool:
+    """Whether a prepared source payload equals an existing copy of it."""
+    ours = {key: value for key, value in payload.items() if key != FRAGMENT_KEY}
+    theirs = {key: value for key, value in existing.items() if key != FRAGMENT_KEY}
+    if "embedding_text_source" in ours and stored_embedding_text(theirs) is None:
+        # Rolling back: the later copy retained text reconstructed from the rest of its payload.
+        for key in ("embedding_text_source", EMBEDDING_TEXT_KEY, EMBEDDING_TEXT_FIELD_KEY):
+            ours.pop(key, None)
+    return ours == theirs
+
+
+async def _parents_with_fragments(
+    client: Any, collection: str, ids: Sequence[int | str]
+) -> set[int | str]:
+    """Which of these source points have derived fragments."""
+    parents: set[int | str] = set()
+    for kind in (int, str):  # One condition cannot match both integers and strings.
+        values = [value for value in ids if isinstance(value, kind)]
+        offset = None
+        while values:
+            records, offset = await client.scroll(
+                collection,
+                limit=1000,
+                offset=offset,
+                scroll_filter=Filter(
+                    must=[
+                        _DERIVED,
+                        FieldCondition(
+                            key=f"{FRAGMENT_KEY}.parent_id",
+                            match=MatchAny(any=cast(Any, values)),
+                        ),
+                    ]
+                ),
+                with_payload=[FRAGMENT_KEY],
+                with_vectors=False,
+            )
+            parents.update(record.payload[FRAGMENT_KEY]["parent_id"] for record in records)
+            if offset is None:
+                break
+    return parents
+
+
+def _is_single_point(payload: dict[str, Any]) -> bool:
+    try:
+        marker = fragment_marker(payload)
+    except ValueError:
+        return False
+    return marker is None or marker["count"] == 1
+
+
+async def _reusable_points(client: Any, target: str, record: Any, existing: Any) -> int:
+    """Size of the complete, valid fragment group a target holds for a source, or 0."""
+    if _sparse_values(record.vector) != _sparse_values(existing.vector):
+        return 0
+    payload = existing.payload or {}
+    try:
+        marker = fragment_marker(payload)
+        if marker is None:
+            return 1
+        await _verify_fragment_group(client, target, existing.id, payload, marker)
+    except (EmbeddingMigrationError, ValueError):
+        return 0
+    return cast(int, marker["count"])
+
+
+async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration rejects ambiguous lineage
     storage: QdrantStorage,
     source: str,
     generation: CollectionGeneration,
-    embedder: EmbeddingClient,
+    embedder: EmbeddingClient | None,
     text_resolver: TextResolver,
     *,
     allow_skip: bool,
     child_payload: ChildPayload | None = None,
     vectorize: Vectorize | None = None,
-) -> int:
+    copy_batch_points: int = 8,
+    reuse: bool = False,
+    live: bool = False,
+    on_window: Callable[[_CopyStats], Awaitable[None]] | None = None,
+) -> _CopyStats:
+    """Embed every source point into a generation.
+
+    ``reuse`` keeps the target's copies of unchanged sources. ``live`` leaves
+    out sources that are being replaced or have no readable text, for a later locked pass.
+    """
+    if copy_batch_points < 1:
+        raise ValueError("copy_batch_points must be positive")
     client = await storage.get_client()
-    offset = None
-    copied = 0
-    while True:
-        records, offset = await client.scroll(
-            source,
-            # A source can retain 24 MB of raw text. Do not accumulate a page
-            # of expanded sources or duplicate their raw payloads in children.
-            limit=1,
-            offset=offset,
-            scroll_filter=Filter(
-                must_not=[
-                    FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0)),
-                ]
-            ),
-            with_payload=True,
-            with_vectors=True,
-        )
-        for record in records:
+    target = generation.physical_name
+    stats = _CopyStats()
+    pending: list[_PendingCopy] = []
+
+    async def flush() -> None:
+        if pending:
+            await _copy_window(
+                client,
+                source,
+                target,
+                embedder,
+                pending,
+                stats,
+                child_payload=child_payload,
+                vectorize=vectorize,
+            )
+            pending.clear()
+        if on_window is not None:
+            await on_window(stats)
+
+    async for page in _source_pages(client, source, 64 if reuse else copy_batch_points):
+        existing = {}
+        stale: set[int | str] = set()
+        if reuse and page:
+            found = await client.retrieve(
+                target,
+                ids=[record.id for record in page],
+                with_payload=True,
+                with_vectors=["sparse"],
+            )
+            existing = {record.id: record for record in found}
+            # A copy that an interrupted replacement shrank to one point may still
+            # have its former fragments. Replace it again to remove them.
+            stale = await _parents_with_fragments(
+                client,
+                target,
+                [
+                    cast(int | str, record.id)
+                    for record in found
+                    if _is_single_point(record.payload or {})
+                ],
+            )
+        for record in page:
             payload = dict(record.payload or {})
-            if record.id == 0:
-                if payload.get("type") != "__metadata__":
-                    raise EmbeddingMigrationError("Reserved point ID 0 contains source data")
-                continue
-            if payload.get("type") == "__metadata__":
-                raise EmbeddingMigrationError("Unexpected metadata point outside reserved ID 0")
-            marker = fragment_marker(payload)
-            if marker is not None:
-                await _verify_fragment_group(
-                    client,
-                    source,
-                    cast(int | str, record.id),
-                    payload,
-                    marker,
-                )
-            text = await _prepare_copy_payload(payload, text_resolver)
+            try:
+                marker = fragment_marker(payload)
+                if marker is not None:
+                    await _verify_fragment_group(client, source, record.id, payload, marker)
+            except (EmbeddingMigrationError, ValueError):
+                if live:
+                    continue
+                raise
+            try:
+                text = await _prepare_copy_payload(payload, text_resolver)
+            except Exception:
+                if live:
+                    logger.debug("Leaving source %r for catch-up", record.id, exc_info=True)
+                    continue
+                raise
             if text is None:
                 if not allow_skip:
                     raise EmbeddingMigrationError(
                         f"Point {record.id!r} cannot be omitted without a source finalizer"
                     )
                 continue
+            stats.source_ids.add(record.id)
+            copy = existing.get(record.id)
+            if (
+                copy is not None
+                and record.id not in stale
+                and _same_source(payload, copy.payload or {})
+            ):
+                points = await _reusable_points(client, target, record, copy)
+                if points:
+                    stats.points += points
+                    stats.reused += 1
+                    continue
             sparse = record.vector.get("sparse") if isinstance(record.vector, dict) else None
             if not isinstance(sparse, (SparseVector, dict)):
                 raise EmbeddingMigrationError(f"Point {record.id!r} has no retained sparse vector")
-            points = await fragment_point(
-                embedder,
-                point_id=cast(int | str, record.id),
-                payload=payload,
-                sparse=sparse,
-                text=text,
-                child_payload=child_payload,
-                vectorize=vectorize,
+            pending.append(_PendingCopy(record, payload, text, sparse, copy is not None))
+            if (
+                len(pending) >= copy_batch_points
+                or sum(len(item.text) for item in pending) >= _MAX_WINDOW_CHARS
+            ):
+                await flush()
+    await flush()
+    if not live:
+        await _verify_fragment_orphans(client, source)
+    return stats
+
+
+async def _copy_window(  # noqa: PLR0917
+    client: Any,
+    source: str,
+    target: str,
+    embedder: EmbeddingClient | None,
+    window: Sequence[_PendingCopy],
+    stats: _CopyStats,
+    *,
+    child_payload: ChildPayload | None,
+    vectorize: Vectorize | None,
+) -> None:
+    if embedder is None:
+        raise _EmbedderRequiredError(
+            "Source points changed since cutover; an embedder for the target generation is required"
+        )
+    spans = [embedder.split_text(item.text, role="document") for item in window]
+    texts = [span.text for group in spans for span in group]
+    embedded = await embedder.embed_all(texts, role="document")
+    if len(embedded) != len(texts):
+        raise EmbeddingMigrationError("Embedding count does not match the copied source spans")
+    vectors = iter(embedded)
+    batch: list[PointStruct] = []
+    for item, group in zip(window, spans, strict=True):
+        points = await fragment_point(
+            cast(EmbeddingClient, _WindowEmbedder(group, list(islice(vectors, len(group))))),
+            point_id=item.record.id,
+            payload=item.payload,
+            sparse=item.sparse,
+            text=item.text,
+            child_payload=child_payload,
+            vectorize=vectorize,
+        )
+        for start in range(1, len(points), 128):
+            existing = await client.retrieve(
+                source,
+                ids=[point.id for point in points[start : start + 128]],
+                with_payload=[FRAGMENT_KEY],
+                with_vectors=False,
             )
-            for start in range(1, len(points), 128):
-                existing = await client.retrieve(
-                    source,
-                    ids=[point.id for point in points[start : start + 128]],
-                    with_payload=[FRAGMENT_KEY],
-                    with_vectors=False,
-                )
-                for collision in existing:
-                    old_marker = fragment_marker(collision.payload or {})
-                    if old_marker is None or old_marker["index"] == 0:
-                        raise EmbeddingMigrationError(
-                            f"Derived fragment ID {collision.id!r} collides with source data"
-                        )
-                    if old_marker["parent_id"] != record.id:
-                        raise EmbeddingMigrationError("Derived fragment IDs collide across sources")
-            await _upsert_copy_points(client, generation.physical_name, points)
-            copied += len(points)
+            for collision in existing:
+                old_marker = fragment_marker(collision.payload or {})
+                if old_marker is None or old_marker["index"] == 0:
+                    raise EmbeddingMigrationError(
+                        f"Derived fragment ID {collision.id!r} collides with source data"
+                    )
+                if old_marker["parent_id"] != item.record.id:
+                    raise EmbeddingMigrationError("Derived fragment IDs collide across sources")
+        batch.extend(points)
+    await _upsert_copy_points(client, target, batch)
+    for item in window:
+        if item.replaces:
+            await client.delete(
+                target,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(
+                                key=f"{FRAGMENT_KEY}.parent_id",
+                                match=MatchValue(value=item.record.id),
+                            ),
+                            _DERIVED,
+                        ],
+                        must_not=[HasIdCondition(has_id=[point.id for point in batch])],
+                    )
+                ),
+                wait=True,
+                ordering=WriteOrdering.STRONG,
+            )
+    stats.points += len(batch)
+    stats.embedded += len(window)
+
+
+async def _delete_removed_sources(client: Any, target: str, source_ids: set[int | str]) -> int:
+    """Delete the target's copies of sources, with their fragments, that no longer exist."""
+    removed: list[int | str] = []
+    offset = None
+    while True:
+        records, offset = await client.scroll(
+            target,
+            limit=1000,
+            offset=offset,
+            scroll_filter=Filter(must_not=[_DERIVED]),
+            with_payload=False,
+            with_vectors=False,
+        )
+        removed.extend(
+            record.id for record in records if record.id != 0 and record.id not in source_ids
+        )
         if offset is None:
-            await _verify_fragment_orphans(client, source)
-            return copied
+            break
+    for start in range(0, len(removed), 128):
+        ids = removed[start : start + 128]
+        # One condition cannot match both integer and string parents.
+        by_type = ([i for i in ids if isinstance(i, int)], [i for i in ids if isinstance(i, str)])
+        await client.delete(
+            target,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    should=[
+                        HasIdCondition(has_id=list(ids)),
+                        *(
+                            FieldCondition(
+                                key=f"{FRAGMENT_KEY}.parent_id",
+                                match=MatchAny(any=cast(Any, values)),
+                            )
+                            for values in by_type
+                            if values
+                        ),
+                    ]
+                )
+            ),
+            wait=True,
+            ordering=WriteOrdering.STRONG,
+        )
+    return len(removed)
 
 
 async def _verify_fragment_group(
@@ -297,6 +807,11 @@ async def _verify_fragment_group(
         or marker["end"] > len(raw)
     ):
         raise EmbeddingMigrationError("Canonical fragment source does not match lineage")
+    if marker["count"] == 1:
+        # The orphan check rejects any child that claims this parent.
+        if marker["end"] != len(raw):
+            raise EmbeddingMigrationError("Embedding fragment group leaves source uncovered")
+        return
     intervals: dict[int, tuple[int, int]] = {0: (0, marker["end"])}
     offset = None
     while True:
@@ -415,7 +930,7 @@ async def _verify_candidate_fragments(client: Any, target: str) -> None:
             offset=offset,
             scroll_filter=Filter(
                 must_not=[
-                    FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0)),
+                    _DERIVED,
                 ]
             ),
             with_payload=True,
@@ -596,10 +1111,10 @@ async def current_embedding_binding(
 
     A replacement published after this check leaves the caller on the previous
     generation until its operation ends. That generation stays readable:
-    _publish() only moves the alias, in one atomic request, and nothing in this
-    module deletes a collection, failed candidates included. The client's next
+    _publish() only moves the alias, in one atomic request, and only
+    prune_embedding_generations() deletes collections. The client's next
     check then returns None, and the locked path fails closed (or rebinds when
-    the new generation has the same identity) as it does today; a read that
+    the new generation has the same document space) as it does today; a read that
     bound under the lock just before the publish has the same window. Deleting
     generations is left to operators: one deleted within that window fails the
     caller's next request with Qdrant's not-found error, as it would for a read
@@ -617,7 +1132,104 @@ async def current_embedding_binding(
     return bound
 
 
-async def ensure_embedding_collection(
+async def _create_candidate(
+    storage: QdrantStorage,
+    logical_name: str,
+    source: str | None,
+    identity: EmbeddingIdentity,
+    metadata: dict[str, Any] | None,
+    **fields: Any,
+) -> CollectionGeneration:
+    target = f"{_candidate_prefix(logical_name, source, identity)}{uuid4().hex}"
+    generation = CollectionGeneration(logical_name, target, identity, source is not None)
+    await storage.create_collection(target, dense_dim=identity.dimension)
+    await _write_manifest(storage, generation, source, metadata or {}, "building", **fields)
+    client = await storage.get_client()
+    await client.create_payload_index(
+        collection_name=target,
+        field_name=f"{FRAGMENT_KEY}.parent_id",
+        field_schema=PayloadSchemaType.KEYWORD,
+        wait=True,
+    )
+    return generation
+
+
+def _candidate_prefix(logical_name: str, source: str | None, identity: EmbeddingIdentity) -> str:
+    lineage = hashlib.sha256(
+        f"{logical_name}\0{source}\0{identity.document_fingerprint}".encode()
+    ).hexdigest()
+    return f"vcgen_{lineage[:24]}_"
+
+
+async def _finish_cutover(
+    storage: QdrantStorage,
+    generation: CollectionGeneration,
+    *,
+    source: str | None,
+    index_source: str | None,
+    copied: int,
+    cutover: dict[str, Any],
+    finalize_candidate: CandidateFinalizer | None,
+    payload_indexes: Sequence[tuple[str, PayloadIndexSchema]],
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Verify a copied target, mark it ready and publish it, under the collection lock."""
+    client = await storage.get_client()
+    target = generation.physical_name
+    # Check every generated point even when a finalizer will add source-backed
+    # groups. A finalizer must never mask an incomplete transport write.
+    count = await client.count(target, exact=True)
+    if count.count != copied + 1:
+        raise EmbeddingMigrationError("Candidate point count does not match the completed copy")
+    if finalize_candidate is not None:
+        await finalize_candidate(target)
+        await _verify_candidate_fragments(client, target)
+    await _copy_indexes(storage, index_source, target, payload_indexes)
+    if metadata is None:
+        metadata = await storage.get_metadata(target)
+    await _write_manifest(storage, generation, source, metadata or {}, "ready", **cutover)
+    await _verify_generation(storage, generation)
+    await _publish(storage, generation.logical_name, target)
+    try:
+        # Only a missing alias of a published generation is a fault.
+        await _update_manifest(storage, target, published=True)
+    except Exception:
+        logger.warning("Could not record publication of %s", target, exc_info=True)
+
+
+def _incomplete(source: str | None, target: str, error: Exception) -> EmbeddingMigrationError:
+    return EmbeddingMigrationError(
+        f"Embedding migration did not complete; source {source!r} is retained and "
+        f"candidate {target!r} requires an active-pointer check before reuse: "
+        f"{_exception_description(error)}"
+    )
+
+
+async def _check_inline_migration(
+    storage: QdrantStorage,
+    logical_name: str,
+    source: str,
+    policy: AutoMigrate,
+    max_points: int,
+) -> None:
+    advice = (
+        f"run `vector-core-embed migrate` for {logical_name!r}, "
+        "or restore the previous embedding configuration"
+    )
+    if policy == "never":
+        raise EmbeddingMigrationError(
+            f"Collection {source!r} needs re-embedding and automatic migration is off; {advice}"
+        )
+    if policy == "auto":
+        count = await _count_sources(await storage.get_client(), source)
+        if count > max_points:
+            raise EmbeddingMigrationError(
+                f"Collection {source!r} needs {count} points re-embedded, more than the "
+                f"inline limit of {max_points}; {advice}"
+            )
+
+
+async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-closed binding decision
     storage: QdrantStorage,
     logical_name: str,
     embedder: EmbeddingClient,
@@ -628,33 +1240,57 @@ async def ensure_embedding_collection(
     finalize_candidate: CandidateFinalizer | None = None,
     child_payload: ChildPayload | None = None,
     vectorize: Vectorize | None = None,
+    auto_migrate: AutoMigrate | None = None,
+    inline_migration_max_points: int | None = None,
+    allow_rollback: bool = False,
 ) -> CollectionGeneration:
     """Bind to a complete compatible generation, rebuilding reversibly if needed.
 
-    Unknown legacy identity always triggers re-embedding. All point types are
+    Unknown legacy identity always needs re-embedding. All point types are
     copied; a resolver must fail rather than fabricate unavailable source text.
     Returning None omits a point for an optional source-backed finalizer, which
     must raise on any incomplete rebuild. Failed candidates are retained and
     never published. Retrying starts a fresh candidate, so deletes during an
     interrupted build cannot strand stale points.
 
+    ``auto_migrate`` and ``inline_migration_max_points`` default to the
+    client's, then to the global settings, and decide whether an existing index
+    may be rebuilt here at all.
+    Returning to an embedding space this index has already left is refused
+    unless ``allow_rollback`` is set, so a client with an outdated configuration
+    cannot undo a migration.
+
     A client already bound before another client publishes a replacement fails
     closed on its next operation. Construct a new client for an intentional
     configuration change. The discovery alias is never a vector I/O target.
 
     With lock_held=False and no payload_indexes, a client whose binding
-    current_embedding_binding() confirms returns it without taking the
+    current_embedding_binding() confirms, or an unbound client whose embedding
+    space the active generation already holds, is bound without taking the
     collection lock, so its reads never wait for a write or migration that
     holds it. Every other call takes the lock; a payload index request is
     ensured under it on every call, as Qdrant's index state is not part of the
     lock-free check.
     """
+    binding_key = (_storage_scope(storage.url), logical_name)
+    bindings = _bindings.setdefault(embedder, {})
     if not lock_held:
         # Index state is not part of the lock-free check, so index requests lock.
-        if not payload_indexes and (
-            reused := await current_embedding_binding(storage, logical_name, embedder)
-        ):
-            return reused
+        if not payload_indexes:
+            if reused := await current_embedding_binding(storage, logical_name, embedder):
+                return reused
+            if binding_key not in bindings:
+                identity = await embedder.resolve_identity()
+                source = await active_embedding_collection(storage, logical_name)
+                if source is not None:
+                    generation = CollectionGeneration(logical_name, source, identity, False)
+                    try:
+                        await _verify_generation(storage, generation)
+                    except EmbeddingMigrationError:
+                        logger.debug("No compatible generation to bind", exc_info=True)
+                    else:
+                        bindings[binding_key] = generation
+                        return generation
         async with embedding_collection_lock(storage, logical_name):
             return await ensure_embedding_collection(
                 storage,
@@ -666,17 +1302,18 @@ async def ensure_embedding_collection(
                 finalize_candidate=finalize_candidate,
                 child_payload=child_payload,
                 vectorize=vectorize,
+                auto_migrate=auto_migrate,
+                inline_migration_max_points=inline_migration_max_points,
+                allow_rollback=allow_rollback,
             )
 
     identity = await embedder.resolve_identity()
     source = await active_embedding_collection(storage, logical_name)
-    binding_key = (_storage_scope(storage.url), logical_name)
-    bindings = _bindings.setdefault(embedder, {})
     bound = bindings.get(binding_key)
     if bound is not None:
         if source != bound.physical_name and source:
-            current_metadata = await storage.get_metadata(source)
-            if _manifest_identity(current_metadata) == identity:
+            current = _parse_manifest(await storage.get_metadata(source))
+            if _is_ready(current, identity):
                 bound = CollectionGeneration(logical_name, source, identity, False)
         if source != bound.physical_name or identity != bound.identity:
             raise EmbeddingMigrationError(
@@ -689,7 +1326,8 @@ async def ensure_embedding_collection(
         return bound
 
     metadata = await storage.get_metadata(source) if source else None
-    if source and _manifest_identity(metadata) == identity:
+    active = _parse_manifest(metadata)
+    if source and _is_ready(active, identity):
         generation = CollectionGeneration(logical_name, source, identity, False)
         await _verify_generation(storage, generation)
         if payload_indexes:
@@ -697,19 +1335,37 @@ async def ensure_embedding_collection(
         bindings[binding_key] = generation
         return generation
 
+    if active is not None and not allow_rollback:
+        if identity.document_fingerprint in active.superseded:
+            raise EmbeddingMigrationError(
+                f"Refusing to migrate {logical_name!r} back to superseded embedding model "
+                f"{identity.model!r}; it now uses {active.identity.model!r}. Update this client's "
+                "embedding configuration, or roll back explicitly."
+            )
+    if source:
+        await _check_inline_migration(
+            storage,
+            logical_name,
+            source,
+            auto_migrate or embedder.auto_migrate or settings.embedding_auto_migrate,
+            next(
+                limit
+                for limit in (
+                    inline_migration_max_points,
+                    embedder.inline_migration_max_points,
+                    settings.embedding_inline_migration_max_points,
+                )
+                if limit is not None
+            ),
+        )
+
     # Never reuse a previously built target: A -> B -> A must start from B, and
     # an interrupted build's source may have changed before a retry.
-    lineage = hashlib.sha256(
-        f"{logical_name}\0{source}\0{identity.fingerprint}".encode()
-    ).hexdigest()
-    target = f"vcgen_{lineage[:24]}_{uuid4().hex}"
-    generation = CollectionGeneration(logical_name, target, identity, source is not None)
-    await storage.create_collection(target, dense_dim=identity.dimension)
-    await _write_manifest(storage, generation, source, metadata or {}, "building")
-    client = await storage.get_client()
+    generation = await _create_candidate(storage, logical_name, source, identity, metadata)
     try:
-        copied = (
-            await _copy_points(
+        stats = _CopyStats()
+        if source:
+            stats = await _copy_points(
                 storage,
                 source,
                 generation,
@@ -719,30 +1375,463 @@ async def ensure_embedding_collection(
                 child_payload=child_payload,
                 vectorize=vectorize,
             )
-            if source
-            else 0
+        await _finish_cutover(
+            storage,
+            generation,
+            source=source,
+            index_source=source,
+            copied=stats.points,
+            cutover=_cutover_fields(source, active, identity),
+            finalize_candidate=finalize_candidate,
+            payload_indexes=payload_indexes,
         )
-        # Check every generated point even when a finalizer will add source-backed
-        # groups. A finalizer must never mask an incomplete transport write.
-        count = await client.count(target, exact=True)
-        if count.count != copied + 1:
-            raise EmbeddingMigrationError("Candidate point count does not match the completed copy")
-        if finalize_candidate is not None:
-            await finalize_candidate(target)
-            await _verify_candidate_fragments(client, target)
-        await _copy_indexes(storage, source, target, payload_indexes)
-        candidate_metadata = await storage.get_metadata(target)
-        await _write_manifest(storage, generation, source, candidate_metadata or {}, "ready")
-        await _verify_generation(storage, generation)
-        await _publish(storage, logical_name, target)
     except Exception as error:
-        raise EmbeddingMigrationError(
-            f"Embedding migration did not complete; source {source!r} is retained and "
-            f"candidate {target!r} requires an active-pointer check before reuse: "
-            f"{_exception_description(error)}"
-        ) from error
+        raise _incomplete(source, generation.physical_name, error) from error
     bindings[binding_key] = generation
     return generation
+
+
+async def _find_candidate(
+    storage: QdrantStorage, logical_name: str, source: str | None, identity: EmbeddingIdentity
+) -> tuple[str, _Manifest] | None:
+    """Find the most complete staged build of this exact migration."""
+    best: tuple[str, _Manifest] | None = None
+    prefix = _candidate_prefix(logical_name, source, identity)
+    for name in await storage.list_collections(prefix=prefix):
+        metadata = await storage.get_metadata(name)
+        # Inline builds are never resumed: their builder does not hold the build lock.
+        if not (_raw_manifest(metadata) or {}).get("resumable"):
+            continue
+        manifest = _parse_manifest(metadata)
+        if (
+            manifest is not None
+            and manifest.state == "building"
+            and manifest.logical_name == logical_name
+            and manifest.source == source
+            and manifest.identity.matches_document_space(identity)
+            and (best is None or manifest.copied_sources > best[1].copied_sources)
+        ):
+            best = (name, manifest)
+    return best
+
+
+async def plan_embedding_migration(
+    storage: QdrantStorage,
+    logical_name: str,
+    embedder: EmbeddingClient,
+    text_resolver: TextResolver | None = None,
+    *,
+    preflight_check: bool = True,
+) -> MigrationPlan:
+    """Inspect a migration without writing anything.
+
+    ``preflight_check`` also asks the backend about its models and validates
+    the embedding dimension; without it the dimension must be configured.
+    """
+    resolve = text_resolver or resolve_shared_embedding_text
+    model_info = None
+    if preflight_check:
+        identity = await embedder.resolve_identity()
+        try:
+            model_info = await embedder.discover_model_info()
+        except Exception:
+            logger.debug("Embedding model discovery failed", exc_info=True)
+    else:
+        identity = embedder.configured_identity()
+    source = await active_embedding_collection(storage, logical_name)
+    active = _parse_manifest(await storage.get_metadata(source)) if source else None
+    needs_migration = not _is_ready(active, identity)
+    total = chars = missing = 0
+    if source and needs_migration:
+        client = await storage.get_client()
+        async for page in _source_pages(client, source, 8, with_vectors=False):
+            for record in page:
+                total += 1
+                try:
+                    text = await _prepare_copy_payload(dict(record.payload or {}), resolve)
+                except Exception:
+                    logger.debug("Source %r has no text", record.id, exc_info=True)
+                    text = None
+                if text is None:
+                    missing += 1
+                else:
+                    chars += len(text)
+    elif source:
+        total = await _count_sources(await storage.get_client(), source)
+    candidate = (
+        await _find_candidate(storage, logical_name, source, identity) if needs_migration else None
+    )
+    return MigrationPlan(
+        logical_name=logical_name,
+        source_collection=source,
+        source_identity=active.identity if active else None,
+        target_identity=identity,
+        needs_migration=needs_migration,
+        total_sources=total,
+        total_chars=chars,
+        missing_sources=missing,
+        resumable_collection=candidate[0] if candidate else None,
+        resumable_sources=candidate[1].copied_sources if candidate else 0,
+        reverts_superseded=needs_migration
+        and active is not None
+        and identity.document_fingerprint in active.superseded,
+        model_info=model_info,
+    )
+
+
+@asynccontextmanager
+async def _build_lock(storage: QdrantStorage, logical_name: str) -> AsyncIterator[None]:
+    """Reject a second staged build; a candidate must have one writer."""
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                async_file_lock(
+                    f"{_lock_scope(storage, logical_name)}-build", timeout=0, lock_dir=_lock_dir()
+                )
+            )
+        except TimeoutError as error:
+            raise EmbeddingMigrationError(
+                f"Another embedding migration of {logical_name!r} is running"
+            ) from error
+        yield
+
+
+async def run_embedding_migration(
+    storage: QdrantStorage,
+    logical_name: str,
+    embedder: EmbeddingClient,
+    text_resolver: TextResolver | None = None,
+    *,
+    finalize_candidate: CandidateFinalizer | None = None,
+    child_payload: ChildPayload | None = None,
+    vectorize: Vectorize | None = None,
+    payload_indexes: Sequence[tuple[str, PayloadIndexSchema]] | None = None,
+    resume: bool = True,
+    build_only: bool = False,
+    copy_batch_points: int = 8,
+    progress_callback: ProgressCallback | None = None,
+) -> MigrationResult:
+    """Migrate in two stages, so writers wait only for the second.
+
+    The build copies the active collection into a candidate without the
+    collection lock. An interrupted build keeps its candidate, and ``resume``
+    continues it. The catch-up then takes the lock, reconciles what changed
+    during the build and publishes. ``build_only`` stops before the catch-up;
+    a later call publishes.
+
+    This is an explicit request, so neither the inline migration policy nor
+    the guard against superseded embedding spaces applies.
+    """
+    resolve = text_resolver or resolve_shared_embedding_text
+    async with _build_lock(storage, logical_name):
+        identity = await embedder.resolve_identity()
+        source = await active_embedding_collection(storage, logical_name)
+        if source is None:
+            raise EmbeddingMigrationError(f"No active collection found for {logical_name!r}")
+        metadata = await storage.get_metadata(source)
+        active = _parse_manifest(metadata)
+        if active is not None and _is_ready(active, identity):
+            return MigrationResult(
+                logical_name, source, source, identity, "unchanged", active.epoch
+            )
+        client = await storage.get_client()
+        found = await _find_candidate(storage, logical_name, source, identity) if resume else None
+        total = await _count_sources(client, source)
+        if found:
+            generation = CollectionGeneration(logical_name, found[0], identity, True)
+        else:
+            generation = await _create_candidate(
+                storage,
+                logical_name,
+                source,
+                identity,
+                metadata,
+                resumable=True,
+                copied_sources=0,
+                total_sources=total,
+            )
+        target = generation.physical_name
+
+        async def copy(stage: Literal["build", "catch_up"]) -> _CopyStats:
+            async def progress(stats: _CopyStats) -> None:
+                done = stats.embedded + stats.reused
+                size = max(total, done)
+                if stage == "build":
+                    await _update_manifest(storage, target, copied_sources=done, total_sources=size)
+                if progress_callback is not None:
+                    progress_callback(MigrationProgress(logical_name, target, stage, done, size))
+
+            return await _copy_points(
+                storage,
+                source,
+                generation,
+                embedder,
+                resolve,
+                allow_skip=finalize_candidate is not None,
+                child_payload=child_payload,
+                vectorize=vectorize,
+                copy_batch_points=copy_batch_points,
+                reuse=stage == "catch_up" or found is not None,
+                live=stage == "build",
+                on_window=progress,
+            )
+
+        try:
+            built = await copy("build")
+            if build_only:
+                return MigrationResult(
+                    logical_name,
+                    source,
+                    target,
+                    identity,
+                    "built",
+                    active.epoch if active else 0,
+                    embedded_sources=built.embedded,
+                    reused_sources=built.reused,
+                )
+            async with embedding_collection_lock(storage, logical_name):
+                if await active_embedding_collection(storage, logical_name) != source:
+                    raise EmbeddingMigrationError(
+                        f"Collection {source!r} was superseded during the build"
+                    )
+                caught_up = await copy("catch_up")
+                deleted = await _delete_removed_sources(client, target, caught_up.source_ids)
+                metadata = await storage.get_metadata(source)
+                active = _parse_manifest(metadata)
+                done = len(caught_up.source_ids)
+                cutover = {
+                    **_cutover_fields(source, active, identity),
+                    "copied_sources": done,
+                    "total_sources": done,
+                }
+                # Writers may have updated the source's metadata since the build began.
+                await _write_manifest(
+                    storage,
+                    generation,
+                    source,
+                    metadata or {},
+                    "building",
+                    resumable=True,
+                    copied_sources=done,
+                    total_sources=done,
+                )
+                await _finish_cutover(
+                    storage,
+                    generation,
+                    source=source,
+                    index_source=source,
+                    copied=caught_up.points,
+                    cutover=cutover,
+                    finalize_candidate=finalize_candidate,
+                    payload_indexes=payload_indexes or (),
+                )
+        except Exception as error:
+            raise _incomplete(source, target, error) from error
+    return MigrationResult(
+        logical_name,
+        source,
+        target,
+        identity,
+        "published",
+        cutover["epoch"],
+        embedded_sources=built.embedded + caught_up.embedded,
+        reused_sources=built.reused,
+        deleted_sources=deleted,
+    )
+
+
+async def rollback_embedding_migration(
+    storage: QdrantStorage,
+    logical_name: str,
+    *,
+    target_collection: str | None = None,
+    embedder: EmbeddingClient | None = None,
+    text_resolver: TextResolver | None = None,
+    child_payload: ChildPayload | None = None,
+    vectorize: Vectorize | None = None,
+    payload_indexes: Sequence[tuple[str, PayloadIndexSchema]] | None = None,
+) -> MigrationResult:
+    """Publish a retained generation again, by default the one the active one replaced.
+
+    Deletes since cutover need no embedding. Points added or changed since
+    then do, with an ``embedder`` of the target's embedding space.
+    """
+    async with embedding_collection_lock(storage, logical_name):
+        source = await active_embedding_collection(storage, logical_name)
+        metadata = await storage.get_metadata(source) if source else None
+        active = _parse_manifest(metadata)
+        if source is None or active is None:
+            raise EmbeddingMigrationError(f"{logical_name!r} has no generation to roll back from")
+        target = target_collection or active.previous_collection
+        if target is None:
+            raise EmbeddingMigrationError(f"{logical_name!r} has no previous generation")
+        if target == source:
+            raise EmbeddingMigrationError(f"Generation {target!r} is already active")
+        if not await storage.collection_exists(target):
+            raise EmbeddingMigrationError(f"Rollback target {target!r} no longer exists")
+        manifest = _parse_manifest(await storage.get_metadata(target))
+        if manifest is None or manifest.state != "ready" or manifest.logical_name != logical_name:
+            raise EmbeddingMigrationError(
+                f"Rollback target {target!r} is not a ready generation of {logical_name!r}"
+            )
+        generation = CollectionGeneration(logical_name, target, manifest.identity, True)
+        await _verify_generation(storage, generation)
+
+        async def copy(client: EmbeddingClient | None) -> _CopyStats:
+            return await _copy_points(
+                storage,
+                source,
+                generation,
+                client,
+                text_resolver or resolve_shared_embedding_text,
+                allow_skip=False,
+                child_payload=child_payload,
+                vectorize=vectorize,
+                reuse=True,
+            )
+
+        try:
+            # Without an embedder this writes nothing before finding a point that needs one.
+            try:
+                stats = await copy(None)
+            except _EmbedderRequiredError:
+                if embedder is None:
+                    raise
+                if not manifest.identity.matches_document_space(await embedder.resolve_identity()):
+                    raise EmbeddingMigrationError(
+                        f"The embedder does not match rollback target {target!r}, "
+                        f"which uses {manifest.identity.model!r}"
+                    ) from None
+                stats = await copy(embedder)
+            client = await storage.get_client()
+            deleted = await _delete_removed_sources(client, target, stats.source_ids)
+            cutover = _cutover_fields(source, active, manifest.identity)
+            await _finish_cutover(
+                storage,
+                generation,
+                source=manifest.source,
+                index_source=source,
+                copied=stats.points,
+                cutover={**cutover, "published": True},
+                finalize_candidate=None,
+                payload_indexes=payload_indexes or (),
+                # The active metadata describes the points just reconciled.
+                metadata=metadata or {},
+            )
+        except Exception as error:
+            raise _incomplete(source, target, error) from error
+    return MigrationResult(
+        logical_name,
+        source,
+        target,
+        manifest.identity,
+        "published",
+        cutover["epoch"],
+        embedded_sources=stats.embedded,
+        reused_sources=stats.reused,
+        deleted_sources=deleted,
+    )
+
+
+async def list_embedding_generations(
+    storage: QdrantStorage, logical_name: str | None = None
+) -> list[GenerationInfo]:
+    """List physical generations, by logical name and then newest first."""
+    client = await storage.get_client()
+    aliases = {
+        (alias.alias_name, alias.collection_name) for alias in (await client.get_aliases()).aliases
+    }
+    result = []
+    for name in await storage.list_collections(prefix="vcgen_"):
+        try:
+            metadata = await storage.get_metadata(name)
+            points = (await client.count(name, exact=True)).count
+        except Exception as error:
+            if _is_not_found(error):  # Deleted since it was listed.
+                continue
+            raise
+        raw = _raw_manifest(metadata)
+        if raw is None or not isinstance(raw.get("logical_name"), str):
+            continue
+        owner = raw["logical_name"]
+        if logical_name is not None and owner != logical_name:
+            continue
+        try:
+            manifest = _parse_manifest(metadata)
+        except EmbeddingMigrationError:
+            manifest = None
+        result.append(
+            GenerationInfo(
+                collection=name,
+                logical_name=owner,
+                state=(manifest.state if manifest else None) or "unknown",
+                active=(_alias_name(owner), name) in aliases,
+                identity=manifest.identity if manifest else None,
+                points=points,
+                epoch=manifest.epoch if manifest else 0,
+                source_collection=manifest.source if manifest else None,
+                previous_collection=manifest.previous_collection if manifest else None,
+                copied_sources=manifest.copied_sources if manifest else 0,
+                total_sources=manifest.total_sources if manifest else 0,
+                updated_at=raw.get("updated_at"),
+            )
+        )
+    result.sort(key=lambda info: (info.active, info.epoch, info.updated_at or ""), reverse=True)
+    return sorted(result, key=lambda info: info.logical_name)
+
+
+async def prune_embedding_generations(
+    storage: QdrantStorage,
+    logical_name: str | None = None,
+    *,
+    keep_retained: int = 1,
+    include_building: bool = False,
+    dry_run: bool = True,
+) -> list[GenerationInfo]:
+    """Delete, or with ``dry_run`` only report, generations no longer needed.
+
+    Keeps aliased generations, the ``keep_retained`` newest ready ones of each
+    index, any index without an active generation, and any whose collection
+    lock is held. The generation the active one replaced counts as newest.
+    """
+    if keep_retained < 0:
+        raise ValueError("keep_retained must be non-negative")
+    owners = {info.logical_name for info in await list_embedding_generations(storage, logical_name)}
+    pruned: list[GenerationInfo] = []
+    for owner in sorted(owners):
+        scope = _lock_scope(storage, owner)
+        async with AsyncExitStack() as stack:
+            try:
+                for name in (f"{scope}-build", scope):
+                    await stack.enter_async_context(
+                        async_file_lock(name, timeout=0, lock_dir=_lock_dir())
+                    )
+            except TimeoutError:
+                logger.info("Not pruning %s: its collection lock is held", owner)
+                continue
+            for info in await _prunable(storage, owner, keep_retained, include_building):
+                if not dry_run:
+                    await storage.delete_collection(info.collection)
+                pruned.append(info)
+    return pruned
+
+
+async def _prunable(
+    storage: QdrantStorage, logical_name: str, keep_retained: int, include_building: bool
+) -> list[GenerationInfo]:
+    client = await storage.get_client()
+    aliased = {alias.collection_name for alias in (await client.get_aliases()).aliases}
+    generations = await list_embedding_generations(storage, logical_name)
+    unused = [info for info in generations if info.collection not in aliased]
+    active = next((info for info in generations if info.active), None)
+    removable: list[GenerationInfo] = []
+    if active is not None:
+        ready = [info for info in unused if info.state == "ready"]
+        ready.sort(key=lambda info: info.collection != active.previous_collection)
+        removable = ready[keep_retained:]
+    if include_building:
+        removable += [info for info in unused if info.state == "building"]
+    return removable
 
 
 async def resolve_shared_embedding_text(

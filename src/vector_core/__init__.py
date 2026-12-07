@@ -12,9 +12,18 @@ Provides:
 - Hash registry for document tracking
 """
 
-__version__ = "1.12.1"
+__version__ = "1.13.0"
 
 # Main exports for convenience
+from vector_core.config import (
+    EmbeddingProfileConfig,
+    clear_server_override,
+    get_embedding_config_path,
+    load_embedding_config,
+    profile_to_settings_kwargs,
+    resolve_profile_name,
+    set_active_profile,
+)
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.client import (
     CircuitBreakerOpenError,
@@ -26,8 +35,26 @@ from vector_core.embeddings.client import (
     EmbeddingSpan,
 )
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
 from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
+from vector_core.errors import (
+    CollectionError,
+    DatabaseConnectionError,
+    DatabaseError,
+    DatabaseIntegrityError,
+    DatabaseLockError,
+    ErrorCategory,
+    ErrorCode,
+    ErrorCollector,
+    ErrorSeverity,
+    IndexingError,
+    PointOperationError,
+    StorageError,
+    error_response,
+    format_error,
+    is_error_response,
+)
 from vector_core.facts import (
     FACTS_CODEBASE_ID,
     DuplicateFactError,
@@ -62,84 +89,6 @@ from vector_core.indexing.points import (
     create_hybrid_point_with_key,
     sparse_to_qdrant,
 )
-from vector_core.search.preprocess import (
-    ProcessedQuery,
-    QueryPreprocessor,
-    create_default_preprocessor,
-)
-from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
-from vector_core.storage import (
-    HashRegistry,
-    HybridSearcher,
-    PayloadIndexSchema,
-    PayloadSchemaType,
-    PointId,
-    QdrantConnectionError,
-    QdrantStorage,
-    RegistryEntry,
-    SearchResult,
-    generate_collection_name,
-    generate_point_id,
-)
-from vector_core.utils.hashing import compute_file_hash, hash_content
-from vector_core.utils.async_helpers import (
-    AsyncSingleton,
-    SingletonInitError,
-    clear_init_locks,
-    get_async_init_lock,
-    sync_cleanup_wrapper,
-)
-from vector_core.utils.sync_singleton import SyncSingleton
-from vector_core.utils.cache import CacheConfig, CacheStats, TTLCache
-from vector_core.utils.locking import (
-    LockManager,
-    async_file_lock,
-    cleanup_stale_locks,
-    file_lock,
-)
-from vector_core.utils.datetime import (
-    DEFAULT_DATETIME,
-    DEFAULT_TIMESTAMP,
-    now_utc,
-    parse_iso_datetime,
-    parse_payload_timestamps,
-)
-from vector_core.utils.validation import (
-    DEFAULT_MAX_LIMIT,
-    DEFAULT_MIN_LIMIT,
-    parse_uuid_or_none,
-    validate_directory_path,
-    validate_file_path,
-    validate_limit,
-    validate_uuid_string,
-)
-from vector_core.utils.sentinel import (
-    UNSET,
-    UnsetType,
-    is_set,
-)
-from vector_core.utils.retry import (
-    RetryExhaustedError,
-    async_retry,
-    retry_operation,
-)
-from vector_core.errors import (
-    CollectionError,
-    DatabaseConnectionError,
-    DatabaseError,
-    DatabaseIntegrityError,
-    DatabaseLockError,
-    ErrorCategory,
-    ErrorCode,
-    ErrorCollector,
-    ErrorSeverity,
-    IndexingError,
-    PointOperationError,
-    StorageError,
-    error_response,
-    format_error,
-    is_error_response,
-)
 from vector_core.logging import (
     CorrelationLogAdapter,
     OperationMetrics,
@@ -152,10 +101,10 @@ from vector_core.logging import (
     operation_timer,
     set_correlation_id,
 )
-from vector_core.paths import (
-    clear_path_cache,
-    get_cache_dir,
-    get_lock_dir,
+from vector_core.mcp import (
+    ToolRegistrationError,
+    log_registered_tools,
+    verify_tools_registered,
 )
 from vector_core.models import (
     BasePayload,
@@ -166,10 +115,81 @@ from vector_core.models import (
     NotePayload,
     payload_to_dict,
 )
-from vector_core.mcp import (
-    ToolRegistrationError,
-    log_registered_tools,
-    verify_tools_registered,
+from vector_core.paths import (
+    clear_path_cache,
+    get_cache_dir,
+    get_lock_dir,
+)
+from vector_core.search.preprocess import (
+    ProcessedQuery,
+    QueryPreprocessor,
+    create_default_preprocessor,
+)
+from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
+from vector_core.storage import (
+    EmbeddingMigrationError,
+    GenerationInfo,
+    HashRegistry,
+    HybridSearcher,
+    MigrationPlan,
+    MigrationProgress,
+    MigrationResult,
+    PayloadIndexSchema,
+    PayloadSchemaType,
+    PointId,
+    QdrantConnectionError,
+    QdrantStorage,
+    RegistryEntry,
+    SearchResult,
+    generate_collection_name,
+    generate_point_id,
+    list_embedding_generations,
+    plan_embedding_migration,
+    prune_embedding_generations,
+    rollback_embedding_migration,
+    run_embedding_migration,
+)
+from vector_core.utils.async_helpers import (
+    AsyncSingleton,
+    SingletonInitError,
+    clear_init_locks,
+    get_async_init_lock,
+    sync_cleanup_wrapper,
+)
+from vector_core.utils.cache import CacheConfig, CacheStats, TTLCache
+from vector_core.utils.datetime import (
+    DEFAULT_DATETIME,
+    DEFAULT_TIMESTAMP,
+    now_utc,
+    parse_iso_datetime,
+    parse_payload_timestamps,
+)
+from vector_core.utils.hashing import compute_file_hash, hash_content
+from vector_core.utils.locking import (
+    LockManager,
+    async_file_lock,
+    cleanup_stale_locks,
+    file_lock,
+)
+from vector_core.utils.retry import (
+    RetryExhaustedError,
+    async_retry,
+    retry_operation,
+)
+from vector_core.utils.sentinel import (
+    UNSET,
+    UnsetType,
+    is_set,
+)
+from vector_core.utils.sync_singleton import SyncSingleton
+from vector_core.utils.validation import (
+    DEFAULT_MAX_LIMIT,
+    DEFAULT_MIN_LIMIT,
+    parse_uuid_or_none,
+    validate_directory_path,
+    validate_file_path,
+    validate_limit,
+    validate_uuid_string,
 )
 
 __all__ = [
@@ -184,6 +204,7 @@ __all__ = [
     "EmbeddingServiceError",
     "CircuitBreakerOpenError",
     "EmbeddingCache",
+    "EmbeddingIdentity",
     "GlobalRequestLimiter",
     "GlobalVocabulary",
     "SparseVectorizer",
@@ -212,6 +233,16 @@ __all__ = [
     "generate_collection_name",
     "generate_point_id",
     "PointId",
+    "EmbeddingMigrationError",
+    "GenerationInfo",
+    "MigrationPlan",
+    "MigrationProgress",
+    "MigrationResult",
+    "list_embedding_generations",
+    "plan_embedding_migration",
+    "prune_embedding_generations",
+    "rollback_embedding_migration",
+    "run_embedding_migration",
     "HashRegistry",
     "RegistryEntry",
     "PayloadSchemaType",
@@ -277,6 +308,14 @@ __all__ = [
     "QueryPreprocessor",
     "ProcessedQuery",
     "create_default_preprocessor",
+    # Embedding profile config
+    "EmbeddingProfileConfig",
+    "clear_server_override",
+    "get_embedding_config_path",
+    "load_embedding_config",
+    "profile_to_settings_kwargs",
+    "resolve_profile_name",
+    "set_active_profile",
     # Settings
     "VectorCoreSettings",
     "VectorCoreSettingsMixin",

@@ -9,7 +9,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from vector_core.settings import settings
 from vector_core.utils.hashing import hash_content
@@ -90,6 +90,11 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             CREATE INDEX IF NOT EXISTS idx_embedding_cache_v2_accessed_at
             ON embedding_cache_v2(accessed_at)
         """)
+        for table in ("embeddings", "embedding_cache_v2"):
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if "namespace" not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN namespace TEXT NOT NULL DEFAULT ''")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_namespace ON {table}(namespace)")
         conn.commit()
 
     @staticmethod
@@ -197,6 +202,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         embeddings: Mapping[str, Sequence[float]],
         *,
         expected_dim: int,
+        namespace: str | None = None,
     ) -> None:
         """Validate and write many vectors as little-endian float32 atomically."""
         if not embeddings:
@@ -205,7 +211,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             raise ValueError("expected_dim must be positive")
 
         now = datetime.now(UTC).isoformat()
-        rows: list[tuple[str, bytes, int, str, str]] = []
+        rows: list[tuple[str, bytes, int, str, str, str]] = []
         for cache_key, vector in embeddings.items():
             if len(vector) != expected_dim or not all(
                 isinstance(value, (int, float))
@@ -217,19 +223,20 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
                     f"invalid embedding for {cache_key}: expected {expected_dim} finite values"
                 )
             blob = struct.pack(f"<{expected_dim}f", *vector)
-            rows.append((cache_key, blob, expected_dim, now, now))
+            rows.append((cache_key, blob, expected_dim, now, now, namespace or ""))
 
         conn = self._get_conn()
         with conn:
             conn.executemany(
                 """
                 INSERT INTO embedding_cache_v2
-                    (cache_key, embedding, dim, created_at, accessed_at)
-                VALUES (?, ?, ?, ?, ?)
+                    (cache_key, embedding, dim, created_at, accessed_at, namespace)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     embedding = excluded.embedding,
                     dim = excluded.dim,
-                    accessed_at = excluded.accessed_at
+                    accessed_at = excluded.accessed_at,
+                    namespace = excluded.namespace
                 """,
                 rows,
             )
@@ -327,6 +334,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         content_hash: str,
         embedding: list[float],
         model: str | None = None,
+        namespace: str | None = None,
     ) -> None:
         """
         Store embedding with optional metadata.
@@ -335,6 +343,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             content_hash: SHA256 hash of the text content
             embedding: Embedding vector
             model: Model name used to generate embedding
+            namespace: Deployment namespace for delete_by_namespace()
         """
         conn = self._get_conn()
         now = datetime.now(UTC).isoformat()
@@ -343,8 +352,8 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             conn.execute(
                 """
                 INSERT OR REPLACE INTO embeddings
-                (content_hash, embedding, model, dim, created_at, accessed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (content_hash, embedding, model, dim, created_at, accessed_at, namespace)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     content_hash,
@@ -353,6 +362,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
                     len(embedding),
                     now,
                     now,
+                    namespace or "",
                 ),
             )
             self._maybe_evict_combined(conn)
@@ -417,7 +427,7 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         with conn:
             self._maybe_evict_combined(conn)
 
-    def stats(self) -> dict:
+    def stats(self) -> dict[str, Any]:
         """Get cache statistics."""
         conn = self._get_conn()
         cursor = conn.execute("""
@@ -430,6 +440,13 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         row = cursor.fetchone()
         count = row[0] or 0
         size_bytes = row[1] or 0
+        groups = conn.execute("""
+            SELECT namespace, dim, COUNT(*) FROM (
+                SELECT namespace, dim FROM embeddings
+                UNION ALL
+                SELECT namespace, dim FROM embedding_cache_v2
+            ) GROUP BY namespace, dim ORDER BY namespace, dim
+        """).fetchall()
 
         with self._stats_lock:
             hits = self._stats["hits"]
@@ -437,6 +454,11 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
 
         return {
             "entries": count,
+            "by_namespace": [
+                {"namespace": namespace, "dim": dim, "entries": entries}
+                for namespace, dim, entries in groups
+            ],
+            "db_size_bytes": self.db_path.stat().st_size,
             "size_mb": round(size_bytes / (1024 * 1024), 2),
             "hits": hits,
             "misses": misses,
@@ -445,9 +467,25 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
 
     def clear(self) -> None:
         """Clear all cached embeddings."""
+        self.clear_all()
+
+    def clear_all(self) -> int:
+        """Clear all cached embeddings and statistics, returning the number deleted."""
         conn = self._get_conn()
-        conn.execute("DELETE FROM embeddings")
-        conn.execute("DELETE FROM embedding_cache_v2")
-        conn.commit()
+        with conn:
+            deleted = sum(
+                conn.execute(f"DELETE FROM {table}").rowcount
+                for table in ("embeddings", "embedding_cache_v2")
+            )
         with self._stats_lock:
             self._stats = {"hits": 0, "misses": 0}
+        return deleted
+
+    def delete_by_namespace(self, namespace: str) -> int:
+        """Delete one namespace's entries ("" means untagged), returning the number deleted."""
+        conn = self._get_conn()
+        with conn:
+            return sum(
+                conn.execute(f"DELETE FROM {table} WHERE namespace = ?", (namespace,)).rowcount
+                for table in ("embeddings", "embedding_cache_v2")
+            )

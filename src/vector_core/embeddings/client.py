@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections import Counter
@@ -21,7 +22,7 @@ import httpx
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
-from vector_core.settings import settings
+from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
 from vector_core.utils.retry import retry_operation
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,11 @@ T = TypeVar("T")
 _query_priority: ContextVar[bool] = ContextVar(
     "vector_core_embedding_query_priority", default=False
 )
+# Role of the current embedding call, for per-role request fields. Set with the
+# priority above, and a context variable for the same reason.
+_request_role: ContextVar[EmbeddingRole] = ContextVar(
+    "vector_core_embedding_request_role", default="document"
+)
 # Set only by resolve_identity() around its probe: the next embed_batch() or
 # embed_all() runs at query priority whatever its role, and clears the grant
 # for everything it calls or starts.
@@ -48,12 +54,14 @@ _identity_probe: ContextVar[bool] = ContextVar(
 
 @contextmanager
 def _request_priority(role: EmbeddingRole) -> Iterator[None]:
-    """Run one embedding call at the priority of its own role or of the identity probe."""
+    """Run one embedding call in its own role, at that role's or the identity probe's priority."""
     priority = _query_priority.set(role == "query" or _identity_probe.get())
     probe = _identity_probe.set(False)
+    request_role = _request_role.set(role)
     try:
         yield
     finally:
+        _request_role.reset(request_role)
         _identity_probe.reset(probe)
         _query_priority.reset(priority)
 
@@ -118,6 +126,15 @@ class EmbeddingServiceError(Exception):
     pass
 
 
+def _retry_after_seconds(response: httpx.Response) -> float:
+    """Parse a numeric Retry-After header, bounded to one minute."""
+    try:
+        seconds = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        return 0.0
+    return min(max(seconds, 0.0), 60.0) if math.isfinite(seconds) else 0.0
+
+
 class _TransientGatewayError(httpx.HTTPStatusError):
     """A retryable gateway response retaining its HTTP request and response."""
 
@@ -170,6 +187,15 @@ class EmbeddingClient:
         reserved_tokens: int | None = None,
         max_request_bytes: int | None = None,
         input_encoding: Literal["text", "token_ids"] | None = None,
+        query_suffix: str | None = None,
+        document_suffix: str | None = None,
+        query_request_instruction: str | None = None,
+        document_request_instruction: str | None = None,
+        dimensions_param: int | None = None,
+        api_key: str | None = None,
+        auto_migrate: Literal["always", "auto", "never"] | None = None,
+        inline_migration_max_points: int | None = None,
+        config: VectorCoreSettings | VectorCoreSettingsMixin | None = None,
     ):
         """
         Initialize embedding client.
@@ -186,17 +212,37 @@ class EmbeddingClient:
             global_concurrency: Cross-process HTTP request capacity. 0 disables it.
                 Waiting query requests are served before document requests.
             limiter_dir: Directory containing stable request-slot lock files.
+            query_request_instruction: Body "instruction" of query requests.
+            document_request_instruction: Body "instruction" of document requests.
+            dimensions_param: Body "dimensions" of every request.
+            api_key: Bearer token. Takes precedence over credentials in base_url.
+            auto_migrate: Migration policy of indexes this client binds. Default from
+                config, else the global settings when binding.
+            inline_migration_max_points: Largest index the "auto" policy migrates.
+                Same default.
+            config: Settings supplying every default. Default is the global settings.
         """
-        self.base_url = (base_url or settings.embedding_url).rstrip("/")
-        self.model = model or settings.embedding_model
-        self.batch_size = batch_size or settings.embedding_batch_size
-        self.timeout = float(timeout or settings.embedding_timeout)
-        self.concurrency = concurrency or settings.embedding_concurrency
-        self.dim = dim if dim is not None else settings.embedding_dim
+        cfg: Any = settings if config is None else config
+        if config is not None:
+            if auto_migrate is None:
+                auto_migrate = cfg.embedding_auto_migrate
+            if inline_migration_max_points is None:
+                inline_migration_max_points = cfg.embedding_inline_migration_max_points
+        self.auto_migrate = auto_migrate
+        self.inline_migration_max_points = inline_migration_max_points
+        # Accept the OpenAI convention of a base URL ending in /v1.
+        self.base_url = re.sub(
+            r"(?<=[^/])/v1$", "", (base_url or cfg.embedding_url).rstrip("/")
+        ).rstrip("/")
+        self.model = model or cfg.embedding_model
+        self.batch_size = batch_size or cfg.embedding_batch_size
+        self.timeout = float(timeout or cfg.embedding_timeout)
+        self.concurrency = concurrency or cfg.embedding_concurrency
+        self.dim = dim if dim is not None else cfg.embedding_dim
         self._max_text_chars = (
-            max_text_chars if max_text_chars is not None else settings.embedding_max_text_chars
+            max_text_chars if max_text_chars is not None else cfg.embedding_max_text_chars
         )
-        self.profile = profile if profile is not None else settings.embedding_profile
+        self.profile = profile if profile is not None else cfg.embedding_profile
         if self.profile == "auto":
             alias = self.model.lower().replace("_", "-")
             self.profile = (
@@ -209,18 +255,16 @@ class EmbeddingClient:
         if self.profile not in {"raw", "qwen3", "nemotron3"}:
             raise ValueError(f"Unknown embedding profile: {self.profile}")
         instruction = (
-            query_instruction
-            if query_instruction is not None
-            else settings.embedding_query_instruction
+            query_instruction if query_instruction is not None else cfg.embedding_query_instruction
         )
         default_query = {
             "raw": "",
             "qwen3": f"Instruct: {instruction}\nQuery:",
             "nemotron3": "query: ",
         }
-        query_prefix = query_prefix if query_prefix is not None else settings.embedding_query_prefix
+        query_prefix = query_prefix if query_prefix is not None else cfg.embedding_query_prefix
         document_prefix = (
-            document_prefix if document_prefix is not None else settings.embedding_document_prefix
+            document_prefix if document_prefix is not None else cfg.embedding_document_prefix
         )
         self.query_prefix = default_query[self.profile] if query_prefix is None else query_prefix
         self.document_prefix = (
@@ -228,30 +272,46 @@ class EmbeddingClient:
             if document_prefix is None
             else document_prefix
         )
+        suffix = query_suffix if query_suffix is not None else cfg.embedding_query_suffix
+        self.query_suffix = suffix or ""
+        suffix = document_suffix if document_suffix is not None else cfg.embedding_document_suffix
+        self.document_suffix = suffix or ""
+        self.query_request_instruction = (
+            query_request_instruction
+            if query_request_instruction is not None
+            else cfg.embedding_query_request_instruction
+        )
+        self.document_request_instruction = (
+            document_request_instruction
+            if document_request_instruction is not None
+            else cfg.embedding_document_request_instruction
+        )
+        self.dimensions_param = (
+            dimensions_param if dimensions_param is not None else cfg.embedding_dimensions_param
+        )
+        if self.dimensions_param is not None and self.dimensions_param <= 0:
+            raise ValueError("Embedding dimensions parameter must be positive")
+        self._api_key = (api_key if api_key is not None else cfg.embedding_api_key) or None
         self.max_input_tokens = (
-            max_input_tokens
-            if max_input_tokens is not None
-            else settings.embedding_max_input_tokens
+            max_input_tokens if max_input_tokens is not None else cfg.embedding_max_input_tokens
         )
         self.tokenizer_add_special_tokens = (
             tokenizer_add_special_tokens
             if tokenizer_add_special_tokens is not None
-            else settings.embedding_tokenizer_add_special_tokens
+            else cfg.embedding_tokenizer_add_special_tokens
         )
         self.reserved_tokens = (
-            reserved_tokens if reserved_tokens is not None else settings.embedding_reserved_tokens
+            reserved_tokens if reserved_tokens is not None else cfg.embedding_reserved_tokens
         )
         self.max_request_bytes = (
-            max_request_bytes
-            if max_request_bytes is not None
-            else settings.embedding_max_request_bytes
+            max_request_bytes if max_request_bytes is not None else cfg.embedding_max_request_bytes
         )
         self.input_encoding = (
-            input_encoding if input_encoding is not None else settings.embedding_input_encoding
+            input_encoding if input_encoding is not None else cfg.embedding_input_encoding
         )
         if self.input_encoding not in {"text", "token_ids"}:
             raise ValueError(f"Unknown embedding input encoding: {self.input_encoding}")
-        tokenizer_path = tokenizer_path or settings.embedding_tokenizer_path
+        tokenizer_path = tokenizer_path or cfg.embedding_tokenizer_path
         self._tokenizer = None
         self.tokenizer_fingerprint = None
         self.tokenizer_implementation = None
@@ -277,7 +337,7 @@ class EmbeddingClient:
         if self.input_encoding == "token_ids" and self._tokenizer is None:
             raise ValueError("Token-ID embedding input requires a local tokenizer")
         byte_limit = (
-            max_input_bytes if max_input_bytes is not None else settings.embedding_max_input_bytes
+            max_input_bytes if max_input_bytes is not None else cfg.embedding_max_input_bytes
         )
         self.max_input_bytes = byte_limit or 0
         if self.max_input_bytes < 0 or (
@@ -297,22 +357,23 @@ class EmbeddingClient:
         self._identity: EmbeddingIdentity | None = None
         self._identity_lock = asyncio.Lock()
         self.cache_namespace = (
-            cache_namespace if cache_namespace is not None else settings.embedding_cache_namespace
+            cache_namespace if cache_namespace is not None else cfg.embedding_cache_namespace
         )
-        self._cache_path = cache_path or (settings.cache_dir / "embeddings.db")
+        self._cache_path = cache_path or (cfg.cache_dir / "embeddings.db")
+        self._cache_max_entries: int = cfg.cache_max_entries
         self._embedding_cache: EmbeddingCache | None = None
         self._embedding_cache_init_lock = asyncio.Lock()
         self._persistent_cache_failed = False
         capacity = (
             global_concurrency
             if global_concurrency is not None
-            else settings.embedding_global_concurrency
+            else cfg.embedding_global_concurrency
         )
         limiter_scope = "\0".join((self.base_url, self.model))
         self._request_limiter = GlobalRequestLimiter(
             capacity,
             limiter_scope,
-            limiter_dir or (settings.cache_dir / "embedding-request-locks"),
+            limiter_dir or (cfg.cache_dir / "embedding-request-locks"),
         )
 
         # Persistent HTTP client (reuse connections)
@@ -330,16 +391,30 @@ class EmbeddingClient:
         # Circuit breaker state (protects against repeated calls to unavailable service)
         self._circuit_failure_count = 0
         self._circuit_open_until: float | None = None
-        self._circuit_threshold = settings.circuit_breaker_threshold
-        self._circuit_reset_time = settings.circuit_breaker_reset_seconds
+        self._circuit_threshold = cfg.circuit_breaker_threshold
+        self._circuit_reset_time = cfg.circuit_breaker_reset_seconds
         self._circuit_lock = threading.Lock()  # Thread-safe circuit state access
+
+    @classmethod
+    def from_settings(
+        cls, cfg: VectorCoreSettings | VectorCoreSettingsMixin, **overrides: Any
+    ) -> "EmbeddingClient":
+        """Build a client from ``cfg`` alone; constructor arguments in ``overrides`` win."""
+        return cls(**{"config": cfg, **overrides})
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create persistent HTTP client."""
         if self._client is None:
+            # A no-op auth stops httpx replacing the bearer token with URL credentials.
+            auth: dict[str, Any] = (
+                {"headers": {"Authorization": f"Bearer {self._api_key}"}, "auth": httpx.Auth()}
+                if self._api_key
+                else {}
+            )
             self._client = httpx.AsyncClient(
                 timeout=self.timeout,
                 limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+                **auth,
             )
             # Track the loop where client was created for safe cleanup
             self._client_loop = asyncio.get_running_loop()
@@ -474,8 +549,21 @@ class EmbeddingClient:
                 results.extend(await self._embed_prepared_batch(batch))
         return results
 
-    def _request_payload(self, inputs: Sequence[str | list[int]]) -> dict[str, Any]:
-        return {"input": inputs, "model": self.model, "encoding_format": "float"}
+    def _request_instruction(self, role: EmbeddingRole) -> str | None:
+        return (
+            self.query_request_instruction if role == "query" else self.document_request_instruction
+        )
+
+    def _request_payload(
+        self, inputs: Sequence[str | list[int]], *, role: EmbeddingRole
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"input": inputs, "model": self.model, "encoding_format": "float"}
+        instruction = self._request_instruction(role)
+        if instruction is not None:
+            payload["instruction"] = instruction
+        if self.dimensions_param is not None:
+            payload["dimensions"] = self.dimensions_param
+        return payload
 
     def _request_batches(
         self, texts: list[str], *, role: EmbeddingRole = "document"
@@ -487,7 +575,11 @@ class EmbeddingClient:
         # JSON array elements serialize independently. Measure singleton bodies
         # once rather than re-tokenizing every growing batch candidate.
         overhead = (
-            len(httpx.Request("POST", self.base_url, json=self._request_payload([])).content)
+            len(
+                httpx.Request(
+                    "POST", self.base_url, json=self._request_payload([], role=role)
+                ).content
+            )
             if self.max_request_bytes is not None
             else 0
         )
@@ -504,7 +596,7 @@ class EmbeddingClient:
             if self.max_request_bytes is not None:
                 singleton_bytes = len(
                     httpx.Request(
-                        "POST", self.base_url, json=self._request_payload([value])
+                        "POST", self.base_url, json=self._request_payload([value], role=role)
                     ).content
                 )
                 if singleton_bytes > self.max_request_bytes:
@@ -543,7 +635,9 @@ class EmbeddingClient:
             self._record_failure()
         raise EmbeddingServiceError(f"Embedding service error: {status} - {reason}") from error
 
-    async def _embed_prepared_batch(self, texts: list[str | list[int]]) -> list[list[float]]:
+    async def _embed_prepared_batch(  # noqa: PLR0915
+        self, texts: list[str | list[int]]
+    ) -> list[list[float]]:
         """Send already formatted inputs; retries and fallback must not format again."""
         if not texts:
             return []
@@ -552,20 +646,27 @@ class EmbeddingClient:
         self._check_circuit()
 
         client = await self._get_client()
-        payload = self._request_payload(texts)
+        payload = self._request_payload(texts, role=_request_role.get())
 
         # Transient errors worth retrying
         transient_exceptions = (httpx.ConnectError, httpx.TimeoutException, _TransientGatewayError)
         interactive = _query_priority.get()
+        not_before = 0.0
 
         async def make_request() -> httpx.Response:
             """Make the embedding request (can be retried on transient errors)."""
+            nonlocal not_before
+            # The retry backoff has already elapsed; wait out the rest of a Retry-After.
+            remaining = not_before - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
             async with self._request_limiter.acquire(interactive=interactive):
                 resp = await client.post(
                     f"{self.base_url}/v1/embeddings",
                     json=payload,
                 )
-            if resp.status_code in {502, 503, 504}:
+            if resp.status_code in {429, 502, 503, 504}:
+                not_before = time.monotonic() + _retry_after_seconds(resp)
                 raise _TransientGatewayError(
                     f"Transient embedding gateway error ({resp.status_code})",
                     request=resp.request,
@@ -696,11 +797,12 @@ class EmbeddingClient:
         if role not in {"query", "document"}:
             raise ValueError(f"Unknown embedding role: {role}")
         prefix = self.query_prefix if role == "query" else self.document_prefix
+        suffix = self.query_suffix if role == "query" else self.document_suffix
         prepared = []
         for index, text in enumerate(texts):
             if not isinstance(text, str) or not text:
                 raise ValueError("Embedding input must be a non-empty string")
-            formatted = prefix + text
+            formatted = prefix + text + suffix
             self._validate_formatted(formatted, index=index, role=role)
             prepared.append(formatted)
         return prepared
@@ -765,7 +867,7 @@ class EmbeddingClient:
 
         Embed each ``context_prefix + span.text`` with the same role. Character
         offsets refer only to ``text``. The optional context repeats for each
-        span and is included, along with the role prefix, in every limit check.
+        span and is included, along with the role prefix and suffix, in every limit check.
         Tokenization uses bounded windows; this guarantees coverage and valid
         spans, not the globally largest possible span for every tokenizer.
         """
@@ -777,13 +879,16 @@ class EmbeddingClient:
         if not isinstance(context_prefix, str):
             raise ValueError("Embedding context prefix must be a string")
         prefix = (self.query_prefix if role == "query" else self.document_prefix) + context_prefix
+        suffix = self.query_suffix if role == "query" else self.document_suffix
         char_budget = (
-            self._max_text_chars - len(prefix) if self._max_text_chars is not None else len(text)
+            self._max_text_chars - len(prefix) - len(suffix)
+            if self._max_text_chars is not None
+            else len(text)
         )
-        byte_budget = self.max_input_bytes - len(prefix.encode("utf-8"))
+        byte_budget = self.max_input_bytes - len((prefix + suffix).encode("utf-8"))
         if char_budget <= 0 or (self.max_input_bytes and byte_budget <= 0):
-            self._validate_formatted(prefix + text[:1], index=0, role=role)
-            raise ValueError("Embedding limits leave no room after the prefix")
+            self._validate_formatted(prefix + text[:1] + suffix, index=0, role=role)
+            raise ValueError("Embedding limits leave no room after the prefix and suffix")
         # A bounded work window prevents a giant retained document from creating
         # millions of tokenizer objects at once. It is not an acceptance limit.
         max_window = min(
@@ -794,15 +899,17 @@ class EmbeddingClient:
             # slice before encoding so byte-only limits also do linear work.
             max_window = min(max_window, byte_budget)
         window = max_window
-        prefix_tokens = 0
+        frame_tokens = 0
+        suffix_tokens = 0
         if self.max_input_tokens is not None:
             assert self._tokenizer is not None
-            prefix_tokens = len(
+            frame_tokens = len(
                 self._tokenizer.encode(
-                    prefix,
+                    prefix + suffix,
                     add_special_tokens=self.tokenizer_add_special_tokens,
                 )
             )
+            suffix_tokens = len(self._tokenizer.encode(suffix, add_special_tokens=False))
         spans: list[EmbeddingSpan] = []
         start = 0
         while start < len(text):
@@ -812,7 +919,7 @@ class EmbeddingClient:
             while body and self.max_input_tokens is not None:
                 assert self._tokenizer is not None
                 encoding = self._tokenizer.encode(
-                    prefix + body,
+                    prefix + body + suffix,
                     add_special_tokens=self.tokenizer_add_special_tokens,
                 )
                 budget = self.max_input_tokens - self.reserved_tokens
@@ -821,43 +928,52 @@ class EmbeddingClient:
                     # Reuse this exact validation, and adapt the next work
                     # window to observed density. Dense inputs should not pay
                     # for eight contexts of tokenization on every emitted span.
-                    body_tokens = max(1, count - prefix_tokens)
-                    usable = max(1, budget - prefix_tokens)
+                    body_tokens = max(1, count - frame_tokens)
+                    usable = max(1, budget - frame_tokens)
                     window = min(max_window, max(1, len(body) * usable // body_tokens))
                     break
-                end = self._token_boundary(encoding, len(prefix), len(body), budget)
+                end = self._token_boundary(encoding, len(prefix), len(body), budget - suffix_tokens)
                 # Never binary-search token counts: boundary merges can make
                 # them nonmonotonic. Re-encode actual token-boundary slices.
                 body = body[:end] if end else body[: len(body) // 2]
             if not body:
                 self._validate_formatted(
-                    prefix + text[start : start + 1], index=len(spans), role=role
+                    prefix + text[start : start + 1] + suffix, index=len(spans), role=role
                 )
-                raise ValueError("Embedding limits cannot fit a source character after the prefix")
+                raise ValueError(
+                    "Embedding limits cannot fit a source character between the prefix and suffix"
+                )
             # Character and byte constraints bounded the slice above; the
             # successful encoding already checked token limits exactly.
             end = start + len(body)
             spans.append(EmbeddingSpan(start, end, body))
             start = end
         if self.input_encoding == "token_ids":
-            return self._merge_tokenless_spans(text, spans, prefix=prefix, role=role)
+            return self._merge_tokenless_spans(text, spans, prefix=prefix, suffix=suffix, role=role)
         return spans
 
     def _merge_tokenless_spans(
-        self, text: str, spans: list[EmbeddingSpan], *, prefix: str, role: EmbeddingRole
+        self,
+        text: str,
+        spans: list[EmbeddingSpan],
+        *,
+        prefix: str,
+        suffix: str,
+        role: EmbeddingRole,
     ) -> list[EmbeddingSpan]:
         """Retain tokenless source runs in an independently embeddable neighbor."""
         assert self._tokenizer is not None
         result: list[EmbeddingSpan] = []
         pending_start: int | None = None
-        byte_budget = self.max_input_bytes - len(prefix.encode("utf-8"))
+        byte_budget = self.max_input_bytes - len((prefix + suffix).encode("utf-8"))
 
         def merge_previous(end: int) -> int | None:
             if not result:
                 return None
             previous = result[-1]
             if self._max_text_chars is not None:
-                end = min(end, previous.start + self._max_text_chars - len(prefix))
+                char_budget = self._max_text_chars - len(prefix) - len(suffix)
+                end = min(end, previous.start + char_budget)
             if self.max_input_bytes:
                 end = min(end, previous.start + byte_budget)
             body = text[previous.start : end]
@@ -867,7 +983,7 @@ class EmbeddingClient:
             if end <= previous.end:
                 return None
             try:
-                self._validate_formatted(prefix + body, index=len(result) - 1, role=role)
+                self._validate_formatted(prefix + body + suffix, index=len(result) - 1, role=role)
             except ValueError:
                 return None
             result[-1] = EmbeddingSpan(previous.start, end, body)
@@ -876,7 +992,8 @@ class EmbeddingClient:
         for span in spans:
             count = len(
                 self._tokenizer.encode(
-                    prefix + span.text, add_special_tokens=self.tokenizer_add_special_tokens
+                    prefix + span.text + suffix,
+                    add_special_tokens=self.tokenizer_add_special_tokens,
                 )
             )
             if not count:
@@ -892,7 +1009,7 @@ class EmbeddingClient:
                     pending_start = merged_end
                 if pending_start < span.start:
                     body = text[pending_start : span.end]
-                    self._validate_formatted(prefix + body, index=len(result), role=role)
+                    self._validate_formatted(prefix + body + suffix, index=len(result), role=role)
                     resolved_span = EmbeddingSpan(pending_start, span.end, body)
                 pending_start = None
             result.append(resolved_span)
@@ -919,6 +1036,15 @@ class EmbeddingClient:
                 tokenizer_implementation=self.tokenizer_implementation,
                 tokenizer_version=self.tokenizer_version,
             )
+        for name, default in (
+            ("query_suffix", ""),
+            ("document_suffix", ""),
+            ("query_request_instruction", None),
+            ("document_request_instruction", None),
+            ("dimensions_param", None),
+        ):
+            if (value := getattr(self, name)) != default:
+                config[name] = value
         return config
 
     def _configured_identity(self) -> EmbeddingIdentity:
@@ -974,6 +1100,32 @@ class EmbeddingClient:
             self._check_identity()
             return self._identity
 
+    async def discover_model_info(self) -> dict[str, Any]:
+        """Ask the backend which models it serves and, where supported, its health.
+
+        ``health`` is None when the backend has no usable ``/health`` endpoint.
+        """
+        client = await self._get_client()
+        try:
+            response = await client.get(f"{self.base_url}/v1/models")
+            response.raise_for_status()
+            models = [item["id"] for item in response.json()["data"]]
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            raise EmbeddingServiceError(f"Cannot list embedding models: {error}") from error
+        health = None
+        try:
+            response = await client.get(f"{self.base_url}/health", timeout=min(self.timeout, 5.0))
+            response.raise_for_status()
+            health = response.json()
+        except (httpx.HTTPError, ValueError):
+            logger.debug("Embedding backend health is unavailable", exc_info=True)
+        return {
+            "model": self.model,
+            "model_available": self.model in models,
+            "available_models": models,
+            "health": health,
+        }
+
     async def _get_embedding_cache(self) -> EmbeddingCache | None:
         """Open the opt-in persistent cache, permanently failing open per client."""
         if not self.cache_namespace or self._persistent_cache_failed:
@@ -986,6 +1138,7 @@ class EmbeddingClient:
                     self._embedding_cache = await asyncio.to_thread(
                         EmbeddingCache,
                         cache_path=self._cache_path,
+                        max_entries=self._cache_max_entries,
                     )
                 except Exception:
                     self._persistent_cache_failed = True
@@ -1223,20 +1376,36 @@ class EmbeddingClient:
             self._persistent_cache_key(text, role=role): embedding
             for text, embedding in zip(effective_texts, embeddings, strict=True)
         }
-        await asyncio.to_thread(cache.set_many, entries, expected_dim=self.dim)
+        await asyncio.to_thread(
+            cache.set_many, entries, expected_dim=self.dim, namespace=self.cache_namespace
+        )
 
     def _persistent_cache_key(
         self, effective_text: str, *, role: EmbeddingRole = "document"
     ) -> str:
-        """Key one effective input to an explicit deployment and endpoint."""
+        """Key the exact input sent to an explicit deployment, wherever it is served.
+
+        Query formatting and the tokenizer version count only through that input.
+        """
         assert self.cache_namespace is not None
+        payload = effective_text
+        if self.input_encoding == "token_ids":
+            assert self._tokenizer is not None
+            ids = self._tokenizer.encode(
+                effective_text, add_special_tokens=self.tokenizer_add_special_tokens
+            ).ids
+            payload = json.dumps(ids)
+        profile = self._configured_identity().document_fingerprint
+        instruction = self._request_instruction(role)
+        if instruction is not None:
+            profile += f"\0{instruction}"
         return EmbeddingCache.make_key(
-            effective_text,
-            namespace=f"{self.cache_namespace}\0{self.base_url}",
+            payload,
+            namespace=self.cache_namespace,
             model=self.model,
             dim=self.dim,
             role=role,
-            profile=self._configured_identity().fingerprint,
+            profile=profile,
         )
 
     async def _embed_all_cached(
@@ -1282,7 +1451,9 @@ class EmbeddingClient:
             )
             fresh = dict(zip(missing_keys, missing_vectors, strict=True))
             try:
-                await asyncio.to_thread(cache.set_many, fresh, expected_dim=self.dim)
+                await asyncio.to_thread(
+                    cache.set_many, fresh, expected_dim=self.dim, namespace=self.cache_namespace
+                )
             except Exception:
                 logger.warning(
                     "Persistent embedding cache write failed; continuing without it",
@@ -1365,6 +1536,12 @@ class SyncEmbeddingClient:
         reserved_tokens: int | None = None,
         max_request_bytes: int | None = None,
         input_encoding: Literal["text", "token_ids"] | None = None,
+        query_suffix: str | None = None,
+        document_suffix: str | None = None,
+        query_request_instruction: str | None = None,
+        document_request_instruction: str | None = None,
+        dimensions_param: int | None = None,
+        api_key: str | None = None,
     ) -> None:
         self._client = EmbeddingClient(
             base_url=base_url,
@@ -1389,6 +1566,12 @@ class SyncEmbeddingClient:
             reserved_tokens=reserved_tokens,
             max_request_bytes=max_request_bytes,
             input_encoding=input_encoding,
+            query_suffix=query_suffix,
+            document_suffix=document_suffix,
+            query_request_instruction=query_request_instruction,
+            document_request_instruction=document_request_instruction,
+            dimensions_param=dimensions_param,
+            api_key=api_key,
         )
         self._bridge = _SyncAsyncBridge()
 
@@ -1409,6 +1592,9 @@ class SyncEmbeddingClient:
 
     def resolve_identity(self) -> EmbeddingIdentity:
         return self._bridge.run(self._client.resolve_identity())
+
+    def discover_model_info(self) -> dict[str, Any]:
+        return self._bridge.run(self._client.discover_model_info())
 
     def split_text(
         self,
