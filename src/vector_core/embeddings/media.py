@@ -8,10 +8,13 @@ import re
 import stat
 import tempfile
 import time
+from array import array
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
+
+from vector_core.utils.locking import file_lock
 
 EMBEDDING_SOURCE_KEY = "embedding_source"
 EMBEDDING_DORMANT_KEY = "embedding_dormant"
@@ -176,18 +179,7 @@ def normalize_image(
         raise ValueError(f"Image rejected as a decompression bomb: {error}") from error
     except (OSError, SyntaxError) as error:
         raise ValueError(f"Cannot decode image: {error}") from error
-    if image.mode in _INTEGER_MODES:
-        # Scale 16-bit samples to 8 bits; converting directly clips them to white.
-        image = image.convert("I").point(lambda value: value * (1 / 256)).convert("L")
-        image.info = {}  # A 16-bit transparency key no longer matches any sample.
-    if image.mode in _ALPHA_MODES or "transparency" in image.info:
-        # Pillow converts premultiplied La only to LA.
-        rgba = (image.convert("LA") if image.mode == "La" else image).convert("RGBA")
-        flattened = image_module.new("RGB", rgba.size, (255, 255, 255))
-        flattened.paste(rgba, mask=rgba.getchannel("A"))
-        image = flattened
-    elif image.mode != "RGB":
-        image = image.convert("RGB")
+    image = _to_rgb(image, image_module)
     size = _fit(image.width, image.height, max_pixels, max_dimension)
     if size != image.size:
         image = image.resize(size, image_module.Resampling.LANCZOS)
@@ -205,6 +197,36 @@ def normalize_image(
         width=image.width,
         height=image.height,
     )
+
+
+def _to_rgb(image: Any, image_module: Any) -> Any:
+    """Convert a decoded Pillow image to opaque RGB flattened onto white."""
+    transparency_mask: Any = None
+    if image.mode in _INTEGER_MODES:
+        raw = image.convert("I")
+        transparent_sample = image.info.get("transparency")
+        if isinstance(transparent_sample, int) and not isinstance(transparent_sample, bool):
+            samples = array("i")
+            samples.frombytes(raw.tobytes())
+            transparency_mask = image_module.frombytes(
+                "L",
+                raw.size,
+                bytes(0 if sample == transparent_sample else 255 for sample in samples),
+            )
+        # Scale 16-bit samples to 8 bits; converting directly clips them to white.
+        image = raw.point(lambda value: value * (1 / 256)).convert("L")
+        image.info = {}
+    if transparency_mask is not None:
+        flattened = image_module.new("RGB", image.size, (255, 255, 255))
+        flattened.paste(image.convert("RGB"), mask=transparency_mask)
+        return flattened
+    if image.mode in _ALPHA_MODES or "transparency" in image.info:
+        # Pillow converts premultiplied La only to LA.
+        rgba = (image.convert("LA") if image.mode == "La" else image).convert("RGBA")
+        flattened = image_module.new("RGB", rgba.size, (255, 255, 255))
+        flattened.paste(rgba, mask=rgba.getchannel("A"))
+        return flattened
+    return image if image.mode == "RGB" else image.convert("RGB")
 
 
 class MediaStore:
@@ -231,35 +253,36 @@ class MediaStore:
     def read_bytes(self, sha256: str) -> bytes:
         return self.path_for(sha256).read_bytes()
 
+    def _shard_lock_path(self, shard: str) -> Path:
+        for directory in (self.root, self.root / ".locks"):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+        return self.root / ".locks" / shard
+
     def put(self, data: bytes) -> str:
         sha256 = hashlib.sha256(data).hexdigest()
         path = self.path_for(sha256)
-        if not path.is_symlink() and path.is_file():
-            try:
-                os.utime(path)  # A fresh reference restarts the garbage collection grace period.
-                return sha256
-            except FileNotFoundError:
-                pass  # Collected meanwhile: write it again.
-        for attempt in range(2):
+        with file_lock(self._shard_lock_path(sha256[:2])):
+            if not path.is_symlink() and path.is_file():
+                try:
+                    os.utime(path)  # Restart the garbage collection grace period.
+                    return sha256
+                except FileNotFoundError:
+                    pass
             for directory in (self.root, path.parent):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.chmod(directory, 0o700)
+            fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
             try:
-                fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
-                break
-            except FileNotFoundError:
-                if attempt:  # Garbage collection removed the emptied shard meanwhile.
-                    raise
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(temp, 0o600)
-            os.replace(temp, path)
-        except BaseException:
-            Path(temp).unlink(missing_ok=True)
-            raise
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(temp, 0o600)
+                os.replace(temp, path)
+            except BaseException:
+                Path(temp).unlink(missing_ok=True)
+                raise
         return sha256
 
     def put_normalized(self, image: NormalizedImage) -> ImagePart:
@@ -323,18 +346,19 @@ class MediaStore:
                 kept_recent += 1
                 continue
             if not dry_run:
-                try:
-                    # A writer may have stored it again since it was listed.
-                    if path.lstat().st_mtime > cutoff:
-                        kept_recent += 1
+                with file_lock(self._shard_lock_path(sha256[:2])):
+                    try:
+                        # Serialized with put(): re-check age under the shard lock before deleting.
+                        if path.lstat().st_mtime > cutoff:
+                            kept_recent += 1
+                            continue
+                        path.unlink()
+                    except FileNotFoundError:
                         continue
-                    path.unlink()
-                except FileNotFoundError:
-                    continue
-                try:
-                    path.parent.rmdir()  # Only succeeds once the shard is empty.
-                except OSError:
-                    pass
+                    try:
+                        path.parent.rmdir()  # Only succeeds once the shard is empty.
+                    except OSError:
+                        pass
             deleted.append(sha256)
             freed += size
         return MediaStoreGCResult(

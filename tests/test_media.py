@@ -5,6 +5,10 @@ import inspect
 import io
 import os
 import stat
+import struct
+import threading
+import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -22,6 +26,7 @@ from vector_core.embeddings.media import (
     normalize_image,
     parse_embedding_source,
 )
+from vector_core.utils.locking import file_lock
 
 SHA = "a" * 64
 
@@ -187,7 +192,10 @@ def test_failed_write_leaves_no_blob(tmp_path: Path, monkeypatch):
     with pytest.raises(OSError):
         store.put(b"blob")
     assert store.list_blobs() == []
-    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+    assert not any(
+        path.is_file() and ".locks" not in path.relative_to(tmp_path).parts
+        for path in tmp_path.rglob("*")
+    )
 
 
 @pytest.mark.parametrize("bad", ["../" + "a" * 61, "A" * 64, "a" * 63, "/etc/passwd", 5])
@@ -358,3 +366,58 @@ def test_extract_media_shas_survives_unknown_schemas():
     }
     assert extract_media_shas(payload) == {SHA, other}
     assert extract_media_shas({}) == set()
+
+
+def test_normalize_16bit_grayscale_preserves_transparency_key_onto_white():
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 2, 1, 16, 0, 0, 0, 0)
+    trns = struct.pack(">H", 0)
+    raw_scanline = b"\x00" + struct.pack(">HH", 0, 32768)
+    png16 = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"tRNS", trns)
+        + _chunk(b"IDAT", zlib.compress(raw_scanline))
+        + _chunk(b"IEND", b"")
+    )
+
+    normalized = normalize_image(png16, fmt="png")
+    with Image.open(io.BytesIO(normalized.data)) as out:
+        assert out.mode == "RGB"
+        assert out.getpixel((0, 0)) == (255, 255, 255)
+        assert out.getpixel((1, 0)) == (128, 128, 128)
+
+
+def test_gc_and_put_serialize_on_shard_lock(tmp_path):
+    store = MediaStore(tmp_path)
+    blob = b"concurrent-refresh-blob"
+    sha = store.put(blob)
+    path = store.path_for(sha)
+    old = time.time() - 10 * 86400
+    os.utime(path, (old, old))
+
+    # Hold the shard lock so gc() blocks before its critical section while the
+    # blob is refreshed; once unlocked, gc() must observe the fresh mtime.
+    gc_result: list[object] = []
+    with file_lock(store._shard_lock_path(sha[:2])):
+        worker = threading.Thread(
+            target=lambda: gc_result.append(store.gc(set(), min_age_days=7, dry_run=False))
+        )
+        worker.start()
+        time.sleep(0.05)
+        assert worker.is_alive()
+        os.utime(path)
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(gc_result) == 1
+    assert gc_result[0].deleted == []  # type: ignore[attr-defined]
+    assert gc_result[0].kept_recent == 1  # type: ignore[attr-defined]
+    assert store.exists(sha)
+    assert store.read_bytes(sha) == blob
