@@ -49,6 +49,13 @@ from qdrant_client.models import (
 
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingSpan
 from vector_core.embeddings.identity import EmbeddingIdentity
+from vector_core.embeddings.media import (
+    EMBEDDING_DORMANT_KEY,
+    EMBEDDING_SOURCE_KEY,
+    MultimodalInput,
+    accepts_multimodal,
+    extract_media_shas,
+)
 from vector_core.settings import settings
 from vector_core.storage.embedding_fragments import (
     FRAGMENT_KEY,
@@ -60,7 +67,7 @@ from vector_core.storage.embedding_fragments import (
     source_hash,
 )
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text as _resolve_shared
-from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.embedding_sources import stored_embedding_input, stored_embedding_text
 from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage
 from vector_core.utils.locking import async_file_lock
 
@@ -107,6 +114,9 @@ class MigrationPlan:
     resumable_sources: int
     reverts_superseded: bool
     model_info: dict[str, Any] | None
+    media_sources: int = 0
+    # Media sources the target cannot embed, copied without a dense vector.
+    dormant_media_sources: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,6 +144,8 @@ class MigrationResult:
     embedded_sources: int = 0
     reused_sources: int = 0
     deleted_sources: int = 0
+    # Media sources copied without a dense vector, which the target cannot embed.
+    dormant_sources: int = 0
 
 
 @dataclass(frozen=True)
@@ -458,6 +470,7 @@ class _CopyStats:
     points: int = 0
     embedded: int = 0
     reused: int = 0
+    dormant: int = 0
     source_ids: set[int | str] = field(default_factory=set)
 
 
@@ -466,8 +479,57 @@ class _PendingCopy:
     record: Any
     payload: dict[str, Any]
     text: str
-    sparse: SparseVector | dict[str, Any]
+    sparse: SparseVector | dict[str, Any] | None
     replaces: bool
+    media: MultimodalInput | None = None
+
+
+def _embeddable(identity: EmbeddingIdentity, item: MultimodalInput) -> bool:
+    """Whether a generation can embed a media source; the client applies the same rule."""
+    return accepts_multimodal(
+        identity.supported_modalities, identity.input_encoding, item.modalities
+    )
+
+
+def _copy_fits_space(copy: Any, media: MultimodalInput | None, identity: EmbeddingIdentity) -> bool:
+    """Whether a target copy is dormant exactly when this generation cannot embed it.
+
+    Generations of one document space can differ in modalities, so a resumed
+    or rolled-back copy may need reviving or retiring.
+    """
+    dormant = bool((copy.payload or {}).get(EMBEDDING_DORMANT_KEY))
+    if media is None:
+        return not dormant
+    if not _embeddable(identity, media):
+        return dormant
+    return not dormant and isinstance(copy.vector, dict) and copy.vector.get("dense") is not None
+
+
+async def _has_revivable_media(client: Any, collection: str, identity: EmbeddingIdentity) -> bool:
+    """Whether a collection holds dormant media sources that ``identity`` can embed."""
+    if not accepts_multimodal(identity.supported_modalities, identity.input_encoding, ()):
+        return False
+    offset = None
+    while True:
+        records, offset = await client.scroll(
+            collection,
+            limit=256,
+            offset=offset,
+            scroll_filter=Filter(
+                must=[FieldCondition(key=EMBEDDING_DORMANT_KEY, match=MatchValue(value=True))]
+            ),
+            with_payload=True,
+            with_vectors=False,
+        )
+        for record in records:
+            try:
+                item = stored_embedding_input(dict(record.payload or {}))
+            except ValueError:
+                continue  # A migration fails closed on it; it cannot be revived.
+            if item is not None and _embeddable(identity, item):
+                return True
+        if offset is None:
+            return False
 
 
 @dataclass
@@ -495,8 +557,10 @@ def _sparse_values(vector: Any) -> dict[int, float] | None:
 
 def _same_source(payload: dict[str, Any], existing: dict[str, Any]) -> bool:
     """Whether a prepared source payload equals an existing copy of it."""
-    ours = {key: value for key, value in payload.items() if key != FRAGMENT_KEY}
-    theirs = {key: value for key, value in existing.items() if key != FRAGMENT_KEY}
+    # Dormancy describes a copy's embedding space, not its source.
+    ignored = {FRAGMENT_KEY, EMBEDDING_DORMANT_KEY}
+    ours = {key: value for key, value in payload.items() if key not in ignored}
+    theirs = {key: value for key, value in existing.items() if key not in ignored}
     if "embedding_text_source" in ours and stored_embedding_text(theirs) is None:
         # Rolling back: the later copy retained text reconstructed from the rest of its payload.
         for key in ("embedding_text_source", EMBEDDING_TEXT_KEY, EMBEDDING_TEXT_FIELD_KEY):
@@ -594,6 +658,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 embedder,
                 pending,
                 stats,
+                generation.identity,
                 child_payload=child_payload,
                 vectorize=vectorize,
             )
@@ -609,7 +674,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 target,
                 ids=[record.id for record in page],
                 with_payload=True,
-                with_vectors=["sparse"],
+                with_vectors=["dense", "sparse"],
             )
             existing = {record.id: record for record in found}
             # A copy that an interrupted replacement shrank to one point may still
@@ -634,13 +699,18 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                     continue
                 raise
             try:
-                text = await _prepare_copy_payload(payload, text_resolver)
+                media = stored_embedding_input(payload)
+                text = (
+                    None
+                    if media is not None
+                    else await _prepare_copy_payload(payload, text_resolver)
+                )
             except Exception:
                 if live:
                     logger.debug("Leaving source %r for catch-up", record.id, exc_info=True)
                     continue
                 raise
-            if text is None:
+            if media is None and text is None:
                 if not allow_skip:
                     raise EmbeddingMigrationError(
                         f"Point {record.id!r} cannot be omitted without a source finalizer"
@@ -652,6 +722,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 copy is not None
                 and record.id not in stale
                 and _same_source(payload, copy.payload or {})
+                and _copy_fits_space(copy, media, generation.identity)
             ):
                 points = await _reusable_points(client, target, record, copy)
                 if points:
@@ -660,9 +731,22 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                     continue
             sparse = record.vector.get("sparse") if isinstance(record.vector, dict) else None
             if not isinstance(sparse, (SparseVector, dict)):
+                sparse = None
+            # Media points may be dense-only; text points always retain a sparse vector.
+            if sparse is None and media is None:
                 raise EmbeddingMigrationError(f"Point {record.id!r} has no retained sparse vector")
-            pending.append(_PendingCopy(record, payload, text, sparse, copy is not None))
-            if (
+            if embedder is None and (media is None or _embeddable(generation.identity, media)):
+                # Raised before writing anything, so a target stays untouched.
+                raise _EmbedderRequiredError(
+                    "Source points changed since cutover; "
+                    "an embedder for the target generation is required"
+                )
+            pending.append(
+                _PendingCopy(record, payload, text or "", sparse, copy is not None, media)
+            )
+            # Without an embedder only dormant copies are pending; they are
+            # written once the whole source is known to need no embedding.
+            if embedder is not None and (
                 len(pending) >= copy_batch_points
                 or sum(len(item.text) for item in pending) >= _MAX_WINDOW_CHARS
             ):
@@ -680,14 +764,86 @@ async def _copy_window(  # noqa: PLR0917
     embedder: EmbeddingClient | None,
     window: Sequence[_PendingCopy],
     stats: _CopyStats,
+    identity: EmbeddingIdentity,
     *,
     child_payload: ChildPayload | None,
     vectorize: Vectorize | None,
 ) -> None:
-    if embedder is None:
+    texts_window = [item for item in window if item.media is None]
+    embed_media: list[tuple[_PendingCopy, MultimodalInput]] = []
+    dormant: list[_PendingCopy] = []
+    for item in window:
+        if item.media is not None:
+            if _embeddable(identity, item.media):
+                embed_media.append((item, item.media))
+            else:
+                dormant.append(item)
+    if embedder is None and (texts_window or embed_media):
         raise _EmbedderRequiredError(
             "Source points changed since cutover; an embedder for the target generation is required"
         )
+    batch: list[PointStruct] = []
+    if texts_window:
+        assert embedder is not None
+        batch.extend(
+            await _text_points(client, source, embedder, texts_window, child_payload, vectorize)
+        )
+    if embed_media:
+        assert embedder is not None
+        vectors = await embedder.embed_multimodal_cached([media for _, media in embed_media])
+        for (item, _), vector in zip(embed_media, vectors, strict=True):
+            batch.append(_media_point(item, {"dense": vector}, dormant=False))
+    # The target cannot embed these: keep their sources, without a dense vector,
+    # so a later migration to a capable model embeds them again.
+    batch.extend(_media_point(item, {}, dormant=True) for item in dormant)
+    await _upsert_copy_points(client, target, batch)
+    for item in window:
+        if item.replaces:
+            await client.delete(
+                target,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[
+                            FieldCondition(
+                                key=f"{FRAGMENT_KEY}.parent_id",
+                                match=MatchValue(value=item.record.id),
+                            ),
+                            _DERIVED,
+                        ],
+                        must_not=[HasIdCondition(has_id=[point.id for point in batch])],
+                    )
+                ),
+                wait=True,
+                ordering=WriteOrdering.STRONG,
+            )
+    stats.points += len(batch)
+    stats.embedded += len(window) - len(dormant)
+    stats.dormant += len(dormant)
+
+
+def _media_point(item: _PendingCopy, vector: dict[str, Any], *, dormant: bool) -> PointStruct:
+    """One unfragmented media copy; a dormant one has no dense vector."""
+    payload = {
+        key: value
+        for key, value in item.payload.items()
+        if key not in {FRAGMENT_KEY, EMBEDDING_DORMANT_KEY}
+    }
+    if dormant:
+        payload[EMBEDDING_DORMANT_KEY] = True
+    if item.sparse is not None:
+        vector = {**vector, "sparse": item.sparse}
+    return PointStruct(id=item.record.id, vector=vector, payload=payload)
+
+
+async def _text_points(  # noqa: PLR0917
+    client: Any,
+    source: str,
+    embedder: EmbeddingClient,
+    window: Sequence[_PendingCopy],
+    child_payload: ChildPayload | None,
+    vectorize: Vectorize | None,
+) -> list[PointStruct]:
+    """Embed text sources, fragmenting any that exceed the model's input limit."""
     spans = [embedder.split_text(item.text, role="document") for item in window]
     texts = [span.text for group in spans for span in group]
     embedded = await embedder.embed_all(texts, role="document")
@@ -696,6 +852,7 @@ async def _copy_window(  # noqa: PLR0917
     vectors = iter(embedded)
     batch: list[PointStruct] = []
     for item, group in zip(window, spans, strict=True):
+        assert item.sparse is not None
         points = await fragment_point(
             cast(EmbeddingClient, _WindowEmbedder(group, list(islice(vectors, len(group))))),
             point_id=item.record.id,
@@ -721,28 +878,7 @@ async def _copy_window(  # noqa: PLR0917
                 if old_marker["parent_id"] != item.record.id:
                     raise EmbeddingMigrationError("Derived fragment IDs collide across sources")
         batch.extend(points)
-    await _upsert_copy_points(client, target, batch)
-    for item in window:
-        if item.replaces:
-            await client.delete(
-                target,
-                points_selector=FilterSelector(
-                    filter=Filter(
-                        must=[
-                            FieldCondition(
-                                key=f"{FRAGMENT_KEY}.parent_id",
-                                match=MatchValue(value=item.record.id),
-                            ),
-                            _DERIVED,
-                        ],
-                        must_not=[HasIdCondition(has_id=[point.id for point in batch])],
-                    )
-                ),
-                wait=True,
-                ordering=WriteOrdering.STRONG,
-            )
-    stats.points += len(batch)
-    stats.embedded += len(window)
+    return batch
 
 
 async def _delete_removed_sources(client: Any, target: str, source_ids: set[int | str]) -> int:
@@ -1440,19 +1576,27 @@ async def plan_embedding_migration(
         identity = embedder.configured_identity()
     source = await active_embedding_collection(storage, logical_name)
     active = _parse_manifest(await storage.get_metadata(source)) if source else None
-    needs_migration = not _is_ready(active, identity)
-    total = chars = missing = 0
+    needs_migration = not _is_ready(active, identity) or (
+        source is not None
+        and await _has_revivable_media(await storage.get_client(), source, identity)
+    )
+    total = chars = missing = media = dormant = 0
     if source and needs_migration:
         client = await storage.get_client()
         async for page in _source_pages(client, source, 8, with_vectors=False):
             for record in page:
                 total += 1
+                payload = dict(record.payload or {})
                 try:
-                    text = await _prepare_copy_payload(dict(record.payload or {}), resolve)
+                    item = stored_embedding_input(payload)
+                    text = None if item else await _prepare_copy_payload(payload, resolve)
                 except Exception:
                     logger.debug("Source %r has no text", record.id, exc_info=True)
-                    text = None
-                if text is None:
+                    item = text = None
+                if item is not None:
+                    media += 1
+                    dormant += not _embeddable(identity, item)
+                elif text is None:
                     missing += 1
                 else:
                     chars += len(text)
@@ -1476,6 +1620,8 @@ async def plan_embedding_migration(
         and active is not None
         and identity.document_fingerprint in active.superseded,
         model_info=model_info,
+        media_sources=media,
+        dormant_media_sources=dormant,
     )
 
 
@@ -1530,11 +1676,16 @@ async def run_embedding_migration(
             raise EmbeddingMigrationError(f"No active collection found for {logical_name!r}")
         metadata = await storage.get_metadata(source)
         active = _parse_manifest(metadata)
-        if active is not None and _is_ready(active, identity):
+        client = await storage.get_client()
+        # The same document space can still gain a modality its dormant sources need.
+        if (
+            active is not None
+            and _is_ready(active, identity)
+            and not await _has_revivable_media(client, source, identity)
+        ):
             return MigrationResult(
                 logical_name, source, source, identity, "unchanged", active.epoch
             )
-        client = await storage.get_client()
         found = await _find_candidate(storage, logical_name, source, identity) if resume else None
         total = await _count_sources(client, source)
         if found:
@@ -1554,7 +1705,7 @@ async def run_embedding_migration(
 
         async def copy(stage: Literal["build", "catch_up"]) -> _CopyStats:
             async def progress(stats: _CopyStats) -> None:
-                done = stats.embedded + stats.reused
+                done = stats.embedded + stats.reused + stats.dormant
                 size = max(total, done)
                 if stage == "build":
                     await _update_manifest(storage, target, copied_sources=done, total_sources=size)
@@ -1588,6 +1739,7 @@ async def run_embedding_migration(
                     active.epoch if active else 0,
                     embedded_sources=built.embedded,
                     reused_sources=built.reused,
+                    dormant_sources=built.dormant,
                 )
             async with embedding_collection_lock(storage, logical_name):
                 if await active_embedding_collection(storage, logical_name) != source:
@@ -1637,6 +1789,7 @@ async def run_embedding_migration(
         embedded_sources=built.embedded + caught_up.embedded,
         reused_sources=built.reused,
         deleted_sources=deleted,
+        dormant_sources=built.dormant + caught_up.dormant,
     )
 
 
@@ -1730,6 +1883,7 @@ async def rollback_embedding_migration(
         embedded_sources=stats.embedded,
         reused_sources=stats.reused,
         deleted_sources=deleted,
+        dormant_sources=stats.dormant,
     )
 
 
@@ -1778,6 +1932,36 @@ async def list_embedding_generations(
         )
     result.sort(key=lambda info: (info.active, info.epoch, info.updated_at or ""), reverse=True)
     return sorted(result, key=lambda info: info.logical_name)
+
+
+async def referenced_media(storage: QdrantStorage) -> set[str]:
+    """Media digests that any collection's points reference.
+
+    Every collection counts, including retained and building generations: a
+    rollback or resumed build re-embeds from the same blobs.
+    """
+    client = await storage.get_client()
+    found: set[str] = set()
+    for name in await storage.list_collections():
+        offset = None
+        while True:
+            try:
+                records, offset = await client.scroll(
+                    name,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=[EMBEDDING_SOURCE_KEY],
+                    with_vectors=False,
+                )
+            except Exception as error:
+                if _is_not_found(error):  # Deleted since it was listed.
+                    break
+                raise
+            for record in records:
+                found |= extract_media_shas(record.payload or {})
+            if offset is None:
+                break
+    return found
 
 
 async def prune_embedding_generations(

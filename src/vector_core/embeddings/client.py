@@ -1,6 +1,7 @@
 """Embedding client for OpenAI-compatible APIs (llama.cpp, vLLM, etc.)."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -9,7 +10,7 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,9 +20,17 @@ from typing import Any, Literal, NoReturn, TypeVar
 
 import httpx
 
+from vector_core.config import normalize_modalities
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
+from vector_core.embeddings.media import (
+    ImagePart,
+    MediaStore,
+    MultimodalInput,
+    TextPart,
+    accepts_multimodal,
+)
 from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
 from vector_core.utils.retry import retry_operation
 
@@ -50,6 +59,16 @@ _request_role: ContextVar[EmbeddingRole] = ContextVar(
 _identity_probe: ContextVar[bool] = ContextVar(
     "vector_core_embedding_identity_probe", default=False
 )
+# A per-call request "instruction" replacing the role's configured one.
+_instruction_override: ContextVar[str | None] = ContextVar(
+    "vector_core_embedding_instruction_override", default=None
+)
+# Chat-template control tokens that user text must not inject into multimodal requests.
+_CONTROL_TOKENS = re.compile(
+    r"<\|(?:im_start|im_end|endoftext|vision_start|vision_end|image_pad|video_pad)\|>"
+)
+# Prefix of persistent cache payloads for multimodal inputs; text payloads are unchanged.
+_PARTS_CACHE_PREFIX = "\0vc-parts-v1\0"
 
 
 @contextmanager
@@ -126,6 +145,17 @@ class EmbeddingServiceError(Exception):
     pass
 
 
+class EmbeddingModalityError(EmbeddingServiceError):
+    """The configured model or input encoding cannot embed an input's modality."""
+
+
+def _sanitize_text(text: str) -> str:
+    """Remove control tokens, including any that a removal itself would form."""
+    while (cleaned := _CONTROL_TOKENS.sub("", text)) != text:
+        text = cleaned
+    return text
+
+
 def _retry_after_seconds(response: httpx.Response) -> float:
     """Parse a numeric Retry-After header, bounded to one minute."""
     try:
@@ -195,6 +225,10 @@ class EmbeddingClient:
         api_key: str | None = None,
         auto_migrate: Literal["always", "auto", "never"] | None = None,
         inline_migration_max_points: int | None = None,
+        supported_modalities: Sequence[str] | None = None,
+        media_preprocessing: dict[str, Any] | None = None,
+        visual_query_instruction: str | None = None,
+        media_store: MediaStore | None = None,
         config: VectorCoreSettings | VectorCoreSettingsMixin | None = None,
     ):
         """
@@ -220,6 +254,12 @@ class EmbeddingClient:
                 config, else the global settings when binding.
             inline_migration_max_points: Largest index the "auto" policy migrates.
                 Same default.
+            supported_modalities: Input modalities of the model, always including "text".
+            media_preprocessing: Image normalization identity (``normalize_image``
+                keyword arguments). Default from settings when images are supported.
+            visual_query_instruction: Body "instruction" of multimodal queries.
+                Empty falls back to query_request_instruction.
+            media_store: Store resolving image parts. Default under shared_data_dir.
             config: Settings supplying every default. Default is the global settings.
         """
         cfg: Any = settings if config is None else config
@@ -291,6 +331,24 @@ class EmbeddingClient:
         )
         if self.dimensions_param is not None and self.dimensions_param <= 0:
             raise ValueError("Embedding dimensions parameter must be positive")
+        self.supported_modalities = normalize_modalities(
+            supported_modalities if supported_modalities is not None else cfg.embedding_modalities
+        )
+        if media_preprocessing is None and "image" in self.supported_modalities:
+            media_preprocessing = {
+                "max_pixels": cfg.embedding_media_max_pixels,
+                "max_dimension": cfg.embedding_media_max_dimension,
+                "fmt": cfg.embedding_media_format,
+            }
+            if cfg.embedding_media_format == "jpeg":
+                media_preprocessing["jpeg_quality"] = cfg.embedding_media_jpeg_quality
+        self.media_preprocessing = media_preprocessing
+        self.visual_query_instruction = (
+            visual_query_instruction
+            if visual_query_instruction is not None
+            else cfg.embedding_visual_query_instruction
+        )
+        self.media_store = media_store or MediaStore(cfg.shared_data_dir / "media")
         self._api_key = (api_key if api_key is not None else cfg.embedding_api_key) or None
         self.max_input_tokens = (
             max_input_tokens if max_input_tokens is not None else cfg.embedding_max_input_tokens
@@ -550,6 +608,9 @@ class EmbeddingClient:
         return results
 
     def _request_instruction(self, role: EmbeddingRole) -> str | None:
+        override = _instruction_override.get()
+        if override is not None:
+            return override
         return (
             self.query_request_instruction if role == "query" else self.document_request_instruction
         )
@@ -635,18 +696,18 @@ class EmbeddingClient:
             self._record_failure()
         raise EmbeddingServiceError(f"Embedding service error: {status} - {reason}") from error
 
-    async def _embed_prepared_batch(  # noqa: PLR0915
-        self, texts: list[str | list[int]]
+    async def _post_embeddings(
+        self, payload: dict[str, Any], count: int, operation_name: str
     ) -> list[list[float]]:
-        """Send already formatted inputs; retries and fallback must not format again."""
-        if not texts:
-            return []
+        """Send one request body with retries and validate its vectors.
 
+        HTTP and response failures raise embedding errors; anything else propagates.
+        Errors never quote the body, which may hold user content or image data.
+        """
         # Check circuit breaker before attempting request
         self._check_circuit()
 
         client = await self._get_client()
-        payload = self._request_payload(texts, role=_request_role.get())
 
         # Transient errors worth retrying
         transient_exceptions = (httpx.ConnectError, httpx.TimeoutException, _TransientGatewayError)
@@ -682,7 +743,7 @@ class EmbeddingClient:
                 retry_exceptions=transient_exceptions,
                 initial_delay=1.0,
                 max_delay=4.0,
-                operation_name=f"embed_batch({len(texts)} texts)",
+                operation_name=operation_name,
             )
         except httpx.ConnectError as e:
             # Connection failed after all retries - record failure for circuit breaker
@@ -701,6 +762,38 @@ class EmbeddingClient:
             ) from e
         except httpx.HTTPStatusError as e:
             self._raise_http_error(e)
+        except httpx.HTTPError as e:
+            # Transport failures such as a reset connection; never quote the request body.
+            self._record_failure()
+            raise EmbeddingServiceError(
+                f"Embedding request to {self.base_url} failed: {type(e).__name__}: {e}"
+            ) from e
+
+        # Success - reset circuit breaker
+        self._record_success()
+        try:
+            data = resp.json()
+            return self._validate_response_embeddings(data, count)
+        except (KeyError, OverflowError, TypeError, ValueError) as error:
+            raise EmbeddingServiceError(
+                f"Embedding service returned an invalid response: {error}"
+            ) from error
+
+    async def _embed_prepared_batch(self, texts: list[str | list[int]]) -> list[list[float]]:
+        """Send already formatted inputs; retries and fallback must not format again."""
+        if not texts:
+            return []
+        payload = self._request_payload(texts, role=_request_role.get())
+        try:
+            return await self._post_embeddings(
+                payload, len(texts), f"embed_batch({len(texts)} texts)"
+            )
+        except (
+            EmbeddingServiceError,
+            EmbeddingInputRejectedError,
+            EmbeddingRequestTooLargeError,
+        ):
+            raise
         except Exception as batch_error:
             # If batch fails, try one at a time to identify the problematic text
             if len(texts) > 1:
@@ -732,16 +825,6 @@ class EmbeddingClient:
             raise EmbeddingServiceError(
                 f"Embedding failed: {batch_error}. Text preview: {preview!r}"
             ) from batch_error
-
-        # Success - reset circuit breaker
-        self._record_success()
-        try:
-            data = resp.json()
-            return self._validate_response_embeddings(data, len(texts))
-        except (KeyError, OverflowError, TypeError, ValueError) as error:
-            raise EmbeddingServiceError(
-                f"Embedding service returned an invalid response: {error}"
-            ) from error
 
     @staticmethod
     def _validate_vector(vector: object, expected_dim: int) -> list[float]:
@@ -1042,6 +1125,8 @@ class EmbeddingClient:
             ("query_request_instruction", None),
             ("document_request_instruction", None),
             ("dimensions_param", None),
+            ("supported_modalities", ("text",)),
+            ("media_preprocessing", None),
         ):
             if (value := getattr(self, name)) != default:
                 config[name] = value
@@ -1148,17 +1233,25 @@ class EmbeddingClient:
                     )
         return self._embedding_cache
 
-    async def embed_single(self, text: str, *, role: EmbeddingRole = "document") -> list[float]:
+    async def embed_single(
+        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+    ) -> list[float]:
         """
         Embed a single text.
 
         Args:
             text: Text to embed
+            instruction: Request "instruction" replacing the role's configured one.
 
         Returns:
             Embedding vector
         """
-        results = await self.embed_batch([text], role=role)
+        token = _instruction_override.set(instruction) if instruction is not None else None
+        try:
+            results = await self.embed_batch([text], role=role)
+        finally:
+            if token is not None:
+                _instruction_override.reset(token)
         return results[0]
 
     async def _get_cache_lock(self) -> asyncio.Lock:
@@ -1172,7 +1265,7 @@ class EmbeddingClient:
         return self._cache_lock
 
     async def embed_single_cached(
-        self, text: str, *, role: EmbeddingRole = "document"
+        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
     ) -> list[float]:
         """
         Embed a single text with in-memory caching (for query use).
@@ -1189,7 +1282,7 @@ class EmbeddingClient:
         # Use SHA256 for better collision resistance (full 64 chars for consistency
         # with EmbeddingCache which uses vector_core.utils.hashing.hash_content)
         effective = self._prepare_texts([text], role=role)[0]
-        cache_key = self._memory_cache_key(effective, role=role)
+        cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
 
         # Lock-free check first (common case - cache hit)
         if cache_key in self._query_cache:
@@ -1199,13 +1292,15 @@ class EmbeddingClient:
         lock = await self._get_cache_lock()
         async with lock:
             # Double-check after acquiring lock
-            cache_key = self._memory_cache_key(effective, role=role)
+            cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
             if cache_key in self._query_cache:
                 return self._query_cache[cache_key]
 
-            result = await self.embed_single(text, role=role)
+            # Overrides of embed_single without the instruction keyword keep working.
+            extra = {} if instruction is None else {"instruction": instruction}
+            result = await self.embed_single(text, role=role, **extra)
             # Auto-detection may have resolved the dimension during this request.
-            cache_key = self._memory_cache_key(effective, role=role)
+            cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
 
             # LRU-style eviction
             if len(self._query_cache) >= self._cache_max_size:
@@ -1216,8 +1311,10 @@ class EmbeddingClient:
             self._query_cache[cache_key] = result
             return result
 
-    def _memory_cache_key(self, text: str, *, role: EmbeddingRole) -> str:
-        data = {
+    def _memory_cache_key(
+        self, text: str, *, role: EmbeddingRole, instruction: str | None = None
+    ) -> str:
+        data: dict[str, Any] = {
             **self._formatting_config(),
             "max_text_chars": self._max_text_chars,
             "endpoint": self.base_url,
@@ -1227,6 +1324,8 @@ class EmbeddingClient:
             "role": role,
             "input": text,
         }
+        if instruction is not None:
+            data["instruction"] = instruction
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     async def _embed_batch_with_semaphore(
@@ -1469,6 +1568,249 @@ class EmbeddingClient:
             progress_cb(len(result), len(result))
         return result
 
+    # Multimodal inputs
+
+    def supports_modality(self, modality: str) -> bool:
+        return modality in self.supported_modalities
+
+    def _check_multimodal(self, items: Sequence[MultimodalInput]) -> None:
+        for index, item in enumerate(items):
+            if not isinstance(item, MultimodalInput):
+                raise TypeError(f"Multimodal input {index} is not a MultimodalInput")
+            if accepts_multimodal(self.supported_modalities, self.input_encoding, item.modalities):
+                continue
+            if self.input_encoding == "token_ids":
+                raise EmbeddingModalityError("Multimodal inputs cannot be sent as token IDs")
+            if unsupported := sorted(item.modalities - set(self.supported_modalities)):
+                raise EmbeddingModalityError(
+                    f"Embedding model {self.model!r} does not accept "
+                    f"{', '.join(unsupported)} input (input {index})"
+                )
+            raise EmbeddingModalityError(
+                f"Embedding model {self.model!r} is text-only and does not accept "
+                f"multimodal requests (input {index})"
+            )
+
+    def _multimodal_instruction(self, is_query: bool, instruction: str | None) -> str | None:
+        if instruction is not None:
+            return instruction
+        if is_query:
+            return self.visual_query_instruction or self.query_request_instruction
+        return self.document_request_instruction
+
+    def _multimodal_cache_key(
+        self, item: MultimodalInput, *, role: EmbeddingRole, instruction: str | None
+    ) -> str:
+        assert self.cache_namespace is not None
+        canonical: dict[str, Any] = {
+            "parts": [
+                {"type": "text", "text": _sanitize_text(part.text)}
+                if isinstance(part, TextPart)
+                else {"type": "image", "sha256": part.sha256, "mime": part.mime}
+                for part in item.parts
+            ]
+        }
+        if self.media_preprocessing is not None:
+            canonical["prep"] = self.media_preprocessing
+        profile = self._configured_identity().document_fingerprint
+        if instruction is not None:
+            profile += f"\0{instruction}"
+        return EmbeddingCache.make_key(
+            _PARTS_CACHE_PREFIX + json.dumps(canonical, sort_keys=True, separators=(",", ":")),
+            namespace=self.cache_namespace,
+            model=self.model,
+            dim=self.dim,
+            role=role,
+            profile=profile,
+        )
+
+    @staticmethod
+    async def _image_bytes(
+        part: ImagePart, store: MediaStore | None, inline_bytes: Mapping[str, bytes] | None
+    ) -> bytes:
+        data = inline_bytes.get(part.sha256) if inline_bytes is not None else None
+        if data is None:
+            if store is None:
+                raise EmbeddingServiceError(f"Image {part.sha256} has no media store or bytes")
+            try:
+                data = await asyncio.to_thread(store.read_bytes, part.sha256)
+            except FileNotFoundError as error:
+                raise EmbeddingServiceError(
+                    f"Image {part.sha256} is missing from the media store"
+                ) from error
+        # Cache keys trust the digest, so the bytes must match it.
+        if hashlib.sha256(data).hexdigest() != part.sha256:
+            raise EmbeddingServiceError(f"Image bytes do not match digest {part.sha256}")
+        return data
+
+    async def _embed_multimodal_item(
+        self,
+        item: MultimodalInput,
+        instruction: str | None,
+        store: MediaStore | None,
+        inline_bytes: Mapping[str, bytes] | None,
+    ) -> list[float]:
+        content: list[dict[str, Any]] = []
+        for part in item.parts:
+            if isinstance(part, TextPart):
+                content.append({"type": "text", "text": _sanitize_text(part.text)})
+                continue
+            encoded = base64.b64encode(await self._image_bytes(part, store, inline_bytes))
+            url = f"data:{part.mime};base64,{encoded.decode('ascii')}"
+            content.append({"type": "image_url", "image_url": {"url": url}})
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "input": [{"content": content}],
+            "encoding_format": "float",
+        }
+        if instruction is not None:
+            payload["instruction"] = instruction
+        if self.dimensions_param is not None:
+            payload["dimensions"] = self.dimensions_param
+        if self.max_request_bytes is not None:
+            size = len(httpx.Request("POST", self.base_url, json=payload).content)
+            if size > self.max_request_bytes:
+                raise EmbeddingRequestTooLargeError(
+                    f"Multimodal embedding input needs a {size}-byte HTTP body; request limit "
+                    f"is {self.max_request_bytes} bytes. Lower the media pixel limit or raise "
+                    "the request byte limit."
+                )
+        vectors = await self._post_embeddings(payload, 1, "embed_multimodal(1 input)")
+        return vectors[0]
+
+    async def embed_multimodal(
+        self,
+        items: Sequence[MultimodalInput],
+        *,
+        is_query: bool = False,
+        instruction: str | None = None,
+        media_store: MediaStore | None = None,
+        inline_bytes: Mapping[str, bytes] | None = None,
+    ) -> list[list[float]]:
+        """Embed text and image inputs, one input per request.
+
+        Image bytes come from ``inline_bytes`` (for ephemeral query images)
+        before ``media_store``, which defaults to the client's store. Text parts
+        are sent without role prefixes; the request instruction formats them.
+        """
+        items = list(items)
+        if not items:
+            return []
+        self._check_identity()
+        self._check_multimodal(items)
+        effective = self._multimodal_instruction(is_query, instruction)
+        store = media_store or self.media_store
+        semaphore = asyncio.Semaphore(self.concurrency)
+
+        async def embed(item: MultimodalInput) -> list[float]:
+            async with semaphore:
+                return await self._embed_multimodal_item(item, effective, store, inline_bytes)
+
+        with _request_priority("query" if is_query else "document"):
+            return list(await asyncio.gather(*(embed(item) for item in items)))
+
+    async def embed_multimodal_single(
+        self,
+        item: MultimodalInput,
+        *,
+        is_query: bool = False,
+        instruction: str | None = None,
+        media_store: MediaStore | None = None,
+        inline_bytes: Mapping[str, bytes] | None = None,
+    ) -> list[float]:
+        vectors = await self.embed_multimodal(
+            [item],
+            is_query=is_query,
+            instruction=instruction,
+            media_store=media_store,
+            inline_bytes=inline_bytes,
+        )
+        return vectors[0]
+
+    async def embed_multimodal_cached(
+        self,
+        items: Sequence[MultimodalInput],
+        *,
+        is_query: bool = False,
+        instruction: str | None = None,
+        media_store: MediaStore | None = None,
+        inline_bytes: Mapping[str, bytes] | None = None,
+    ) -> list[list[float]]:
+        """Like embed_multimodal(), reusing the opt-in persistent cache."""
+        items = list(items)
+        if not items:
+            return []
+        self._check_identity()
+        self._check_multimodal(items)
+        effective = self._multimodal_instruction(is_query, instruction)
+        role: EmbeddingRole = "query" if is_query else "document"
+
+        def key(item: MultimodalInput) -> str:
+            return self._multimodal_cache_key(item, role=role, instruction=effective)
+
+        cache = await self._get_embedding_cache()
+        cached: dict[str, list[float]] = {}
+        # Keys need the dimension, which the first response may resolve.
+        if cache is not None and self.dim > 0:
+            try:
+                cached = await asyncio.to_thread(
+                    cache.get_many, list(dict.fromkeys(map(key, items))), expected_dim=self.dim
+                )
+            except Exception:
+                self._drop_persistent_cache(cache, "read")
+                cache = None
+        # Without hits, keys are unneeded, and they need a cache and a resolved dimension.
+        missing = list(
+            dict.fromkeys(item for item in items if not cached or key(item) not in cached)
+        )
+        fresh: dict[MultimodalInput, list[float]] = {}
+        if missing:
+            vectors = await self.embed_multimodal(
+                missing,
+                is_query=is_query,
+                instruction=effective,
+                media_store=media_store,
+                inline_bytes=inline_bytes,
+            )
+            fresh = dict(zip(missing, vectors, strict=True))
+        if cache is not None and fresh and self.dim > 0:
+            try:
+                await asyncio.to_thread(
+                    cache.set_many,
+                    {key(item): vector for item, vector in fresh.items()},
+                    expected_dim=self.dim,
+                    namespace=self.cache_namespace,
+                )
+            except Exception:
+                self._drop_persistent_cache(cache, "write")
+        return [fresh[item] if item in fresh else cached[key(item)] for item in items]
+
+    def _drop_persistent_cache(self, cache: EmbeddingCache, action: str) -> None:
+        logger.warning(
+            "Persistent embedding cache %s failed; continuing without it", action, exc_info=True
+        )
+        self._persistent_cache_failed = True
+        cache.close()
+        self._embedding_cache = None
+
+    async def embed_multimodal_single_cached(
+        self,
+        item: MultimodalInput,
+        *,
+        is_query: bool = False,
+        instruction: str | None = None,
+        media_store: MediaStore | None = None,
+        inline_bytes: Mapping[str, bytes] | None = None,
+    ) -> list[float]:
+        vectors = await self.embed_multimodal_cached(
+            [item],
+            is_query=is_query,
+            instruction=instruction,
+            media_store=media_store,
+            inline_bytes=inline_bytes,
+        )
+        return vectors[0]
+
 
 class _SyncAsyncBridge:
     """Run async embedding coroutines from synchronous code on one persistent loop."""
@@ -1610,11 +1952,19 @@ class SyncEmbeddingClient:
     ) -> list[list[float]]:
         return self._bridge.run(self._client.embed_batch(texts, role=role))
 
-    def embed_single(self, text: str, *, role: EmbeddingRole = "document") -> list[float]:
-        return self._bridge.run(self._client.embed_single(text, role=role))
+    def embed_single(
+        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+    ) -> list[float]:
+        return self._bridge.run(
+            self._client.embed_single(text, role=role, instruction=instruction)
+        )
 
-    def embed_single_cached(self, text: str, *, role: EmbeddingRole = "document") -> list[float]:
-        return self._bridge.run(self._client.embed_single_cached(text, role=role))
+    def embed_single_cached(
+        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+    ) -> list[float]:
+        return self._bridge.run(
+            self._client.embed_single_cached(text, role=role, instruction=instruction)
+        )
 
     def embed_all(
         self,

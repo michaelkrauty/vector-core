@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.14.0] - 2026-12-22
+
+### Added
+
+- Multimodal embeddings. `MultimodalInput` holds ordered `TextPart` and `ImagePart` parts, and `EmbeddingClient.embed_multimodal`, `embed_multimodal_single` and their `_cached` variants send each input as one request of `text` and `image_url` content parts. Chat-template and vision control tokens are removed from text parts. Images come from `inline_bytes` (for query images that are not stored) or a `MediaStore`, and must match their digest. Text-only models, token-ID clients and unsupported modalities raise `EmbeddingModalityError`, and an oversized request raises `EmbeddingRequestTooLargeError` before it is sent.
+- `normalize_image` applies EXIF orientation, flattens transparency (including premultiplied alpha) onto white, scales 16-bit samples to 8 bits, downscales within a pixel and dimension budget, rejects decompression bombs and re-encodes deterministically. It needs the new `media` extra (Pillow).
+- `MediaStore` keeps images by SHA-256 digest under the shared data directory, written atomically with private permissions. Symlinks and foreign files in it are never listed or deleted.
+- Settings and profile keys `modalities`, `media_max_pixels`, `media_max_dimension`, `media_format`, `media_jpeg_quality` and `visual_query_instruction`. `VECTOR_EMBEDDING_MODALITIES` takes a comma-separated list.
+- `build_embedding_source`, `parse_embedding_source` and `resolve_shared_embedding_input` store and recover a point's multimodal source under `embedding_source`. Unknown schemas fail closed, and `resolve_shared_embedding_text` rejects such payloads.
+- Migrations re-embed media sources from the `MediaStore`. A target model that cannot embed a source receives a dormant copy, without a dense vector and marked `embedding_dormant`, which a later migration to a capable model embeds again, even within the same document space. `MigrationPlan` reports `media_sources` and `dormant_media_sources`, and `MigrationResult` reports `dormant_sources`.
+- `vector-core-embed media gc` deletes stored images that no collection references, including retained and building generations, once they are older than `--days` (default 7). It is a dry run unless `--apply` is given.
+- `embed_single` and `embed_single_cached`, sync and async, accept a per-call request `instruction`.
+
+### Changed
+
+- `EmbeddingIdentity` records `supported_modalities` and `media_preprocessing`. Text-only identities omit both, so their fingerprints, manifests and cache keys are unchanged, and `document_fingerprint` never includes them, so enabling images keeps existing indexes.
+- Embedding transport failures other than connection errors and timeouts, such as a reset connection, raise `EmbeddingServiceError` and count toward the circuit breaker.
+- Requires pydantic-settings 2.7 or later.
+
 ## [1.13.0] - 2026-12-07
 
 Upgrade and restart every process sharing an index together. Older releases lack the new migration guards and can re-embed an upgraded index.

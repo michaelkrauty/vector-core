@@ -42,7 +42,14 @@ _PROFILE_KEYS = (
     "cache_namespace",
     "auto_migrate",
     "inline_migration_max_points",
+    "modalities",
+    "media_max_pixels",
+    "media_max_dimension",
+    "media_format",
+    "media_jpeg_quality",
+    "visual_query_instruction",
 )
+MODALITIES = frozenset({"text", "image"})
 _SETTINGS_FIELDS = {
     **{key: f"embedding_{key}" for key in _PROFILE_KEYS},
     **{f"embedding_{key}": f"embedding_{key}" for key in _PROFILE_KEYS},
@@ -67,6 +74,25 @@ def get_embedding_config_path() -> Path | None:
         return None if override.lower() in {"", "none"} else Path(override).expanduser()
     config_home = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
     return Path(config_home) / "vector-core" / "embedding.toml"
+
+
+def normalize_modalities(value: object) -> tuple[str, ...]:
+    """Sorted, deduplicated embedding modalities, which must include text.
+
+    Accepts a list or a comma-separated string, as the environment provides.
+    """
+    if isinstance(value, str):
+        value = [item.strip() for item in value.split(",") if item.strip()]
+    if not isinstance(value, (list, tuple, set, frozenset)) or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise ValueError("Embedding modalities must be a list of strings")
+    modalities = tuple(sorted({item.strip() for item in value} - {""}))
+    if "text" not in modalities or not set(modalities) <= MODALITIES:
+        raise ValueError(
+            f"Embedding modalities must include 'text' and be among {sorted(MODALITIES)}"
+        )
+    return modalities
 
 
 def load_embedding_config(path: Path | None = None) -> EmbeddingProfileConfig | None:
