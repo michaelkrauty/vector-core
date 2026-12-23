@@ -434,3 +434,68 @@ def test_media_gc_rejects_abbreviations_and_negative_days(capsys):
         with pytest.raises(SystemExit):
             cli.main(argv)
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("upgrade_via", ["migrate", "ensure"])
+async def test_same_space_modality_upgrade_persists_for_later_rollback(
+    storage, isolated, upgrade_via
+):
+    text_only_a = embedder("A", image=False)
+    multimodal_a = embedder("A", image=True)
+    text_only_b = embedder("B", image=False)
+
+    gen_a = await migration.ensure_embedding_collection(storage, "corpus", text_only_a, text)
+    async with embedding_collection_lock(storage, "corpus"):
+        await put(
+            storage,
+            gen_a.physical_name,
+            PointStruct(
+                id=1,
+                vector={"dense": TEXT_VECTOR, "sparse": SPARSE},
+                payload={"type": "document", "content": "hello"},
+            ),
+        )
+
+    # Enable images on the same document space with no dormant media yet.
+    if upgrade_via == "migrate":
+        res = await run_embedding_migration(storage, "corpus", multimodal_a, text)
+        assert res.state == "unchanged"
+    else:
+        bound = await migration.ensure_embedding_collection(storage, "corpus", multimodal_a, text)
+        assert bound.physical_name == gen_a.physical_name
+
+    manifest = migration._parse_manifest(await storage.get_metadata(gen_a.physical_name))
+    assert manifest is not None
+    assert manifest.identity.supports_modality("image")
+
+    # Store a live image point in the upgraded generation, migrate to text-only B, then roll back.
+    sha = isolated.put(b"upgraded-gen-image")
+    async with embedding_collection_lock(storage, "corpus"):
+        await put(
+            storage,
+            gen_a.physical_name,
+            PointStruct(
+                id=2,
+                vector={"dense": MEDIA_VECTOR, "sparse": SPARSE},
+                payload={
+                    "type": "doc_image",
+                    EMBEDDING_SOURCE_KEY: build_embedding_source(
+                        MultimodalInput((TextPart("diagram"), ImagePart(sha, "image/jpeg")))
+                    ),
+                },
+            ),
+        )
+
+    migrated_b = await run_embedding_migration(storage, "corpus", text_only_b, text)
+    assert migrated_b.state == "published"
+    assert migrated_b.dormant_sources == 1
+
+    rolled = await rollback_embedding_migration(storage, "corpus", embedder=multimodal_a)
+    assert rolled.target_collection == gen_a.physical_name
+    client = await storage.get_client()
+    points = await client.retrieve(
+        gen_a.physical_name, ids=[2], with_vectors=True, with_payload=True
+    )
+    assert len(points) == 1
+    assert not (points[0].payload or {}).get(EMBEDDING_DORMANT_KEY)
+    assert isinstance(points[0].vector, dict) and "dense" in points[0].vector

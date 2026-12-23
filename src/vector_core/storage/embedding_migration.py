@@ -18,7 +18,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
@@ -325,7 +325,7 @@ def _is_ready(manifest: _Manifest | None, identity: EmbeddingIdentity) -> bool:
     )
 
 
-async def _verify_generation(storage: QdrantStorage, generation: CollectionGeneration) -> None:
+async def _verify_generation(storage: QdrantStorage, generation: CollectionGeneration) -> _Manifest:
     client = await storage.get_client()
     info = await client.get_collection(generation.physical_name)
     vectors = info.config.params.vectors
@@ -341,6 +341,39 @@ async def _verify_generation(storage: QdrantStorage, generation: CollectionGener
         or manifest.logical_name != generation.logical_name
     ):
         raise EmbeddingMigrationError("Collection generation is incomplete or has invalid identity")
+    return manifest
+
+
+def _capabilities_need_upgrade(stored: EmbeddingIdentity, target: EmbeddingIdentity) -> bool:
+    added_modalities = set(target.supported_modalities) - set(stored.supported_modalities)
+    added_preprocessing = (
+        stored.media_preprocessing is None and target.media_preprocessing is not None
+    )
+    return bool(added_modalities or added_preprocessing)
+
+
+async def _persist_upgraded_capabilities(
+    storage: QdrantStorage,
+    collection: str,
+    active: _Manifest,
+    identity: EmbeddingIdentity,
+) -> None:
+    """Record newly enabled modalities on an active generation in the same document space."""
+    if not _capabilities_need_upgrade(active.identity, identity):
+        return
+    upgraded = replace(
+        active.identity,
+        supported_modalities=(
+            *active.identity.supported_modalities,
+            *identity.supported_modalities,
+        ),
+        media_preprocessing=(
+            active.identity.media_preprocessing
+            if active.identity.media_preprocessing is not None
+            else identity.media_preprocessing
+        ),
+    )
+    await _update_manifest(storage, collection, identity=upgraded.to_dict())
 
 
 def _cutover_fields(
@@ -1421,12 +1454,13 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
                 if source is not None:
                     generation = CollectionGeneration(logical_name, source, identity, False)
                     try:
-                        await _verify_generation(storage, generation)
+                        verified = await _verify_generation(storage, generation)
                     except EmbeddingMigrationError:
                         logger.debug("No compatible generation to bind", exc_info=True)
                     else:
-                        bindings[binding_key] = generation
-                        return generation
+                        if not _capabilities_need_upgrade(verified.identity, identity):
+                            bindings[binding_key] = generation
+                            return generation
         async with embedding_collection_lock(storage, logical_name):
             return await ensure_embedding_collection(
                 storage,
@@ -1465,7 +1499,8 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
     active = _parse_manifest(metadata)
     if source and _is_ready(active, identity):
         generation = CollectionGeneration(logical_name, source, identity, False)
-        await _verify_generation(storage, generation)
+        verified = await _verify_generation(storage, generation)
+        await _persist_upgraded_capabilities(storage, source, verified, identity)
         if payload_indexes:
             await storage.ensure_payload_indexes(source, list(payload_indexes))
         bindings[binding_key] = generation
@@ -1683,6 +1718,11 @@ async def run_embedding_migration(
             and _is_ready(active, identity)
             and not await _has_revivable_media(client, source, identity)
         ):
+            if _capabilities_need_upgrade(active.identity, identity):
+                async with embedding_collection_lock(storage, logical_name):
+                    refreshed = _parse_manifest(await storage.get_metadata(source))
+                    if refreshed is not None and _is_ready(refreshed, identity):
+                        await _persist_upgraded_capabilities(storage, source, refreshed, identity)
             return MigrationResult(
                 logical_name, source, source, identity, "unchanged", active.epoch
             )
