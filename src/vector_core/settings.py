@@ -6,7 +6,7 @@ import warnings
 from collections.abc import Mapping
 from functools import cache
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal, Self
 
 from pydantic import (
     Field,
@@ -17,10 +17,16 @@ from pydantic import (
     model_validator,
 )
 from pydantic.fields import FieldInfo
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from vector_core.config import (
     load_embedding_config,
+    normalize_modalities,
     resolve_profile_name,
     selected_profile_kwargs,
 )
@@ -130,6 +136,16 @@ class VectorCoreSettings(BaseSettings):
     embedding_api_key: str | None = Field(default=None, repr=False)
     embedding_auto_migrate: Literal["always", "auto", "never"] = "always"
     embedding_inline_migration_max_points: int = 500
+    # Input modalities the model embeds; "image" enables multimodal requests.
+    # NoDecode: the environment gives a comma-separated list, not JSON.
+    embedding_modalities: Annotated[tuple[str, ...], NoDecode] = ("text",)
+    # Image normalization before storage and embedding (see normalize_image).
+    embedding_media_max_pixels: int = 1_003_520
+    embedding_media_max_dimension: int = 4096
+    embedding_media_format: Literal["jpeg", "png"] = "jpeg"
+    embedding_media_jpeg_quality: int = 90
+    # Request "instruction" for multimodal queries; empty uses the query one.
+    embedding_visual_query_instruction: str = ""
 
     # Cache (reconstructible data)
     cache_dir: Path = Path.home() / ".cache" / "vector-core"
@@ -229,6 +245,18 @@ class VectorCoreSettings(BaseSettings):
             instance._active_embedding_profile = name
         return instance
 
+    @field_validator("embedding_modalities", mode="before")
+    @classmethod
+    def validate_modalities(cls, v: Any) -> tuple[str, ...]:
+        return normalize_modalities(v)
+
+    @field_validator("embedding_media_jpeg_quality", mode="after")
+    @classmethod
+    def validate_jpeg_quality(cls, v: int) -> int:
+        if not 1 <= v <= 100:
+            raise ValueError(f"embedding_media_jpeg_quality must be 1..100, got {v}")
+        return v
+
     @field_validator(
         "embedding_max_input_bytes",
         "embedding_max_input_tokens",
@@ -256,6 +284,8 @@ class VectorCoreSettings(BaseSettings):
         "scroll_max_results",
         "content_hash_display_length",
         "circuit_breaker_threshold",
+        "embedding_media_max_pixels",
+        "embedding_media_max_dimension",
         mode="after",
     )
     @classmethod
@@ -400,6 +430,12 @@ class VectorCoreSettingsMixin:
             "embedding_api_key",
             "embedding_auto_migrate",
             "embedding_inline_migration_max_points",
+            "embedding_modalities",
+            "embedding_media_max_pixels",
+            "embedding_media_max_dimension",
+            "embedding_media_format",
+            "embedding_media_jpeg_quality",
+            "embedding_visual_query_instruction",
             "active_embedding_profile",
             # Cache
             "cache_dir",

@@ -5,6 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from vector_core.embeddings.media import (
+    EMBEDDING_SOURCE_KEY,
+    MultimodalInput,
+    parse_embedding_source,
+)
 from vector_core.utils.hashing import hash_content
 
 if TYPE_CHECKING:
@@ -31,7 +36,14 @@ def _legacy_note_text(payload: dict[str, Any]) -> str:
 
 
 def stored_embedding_text(payload: dict[str, Any]) -> str | None:
-    """Read an explicit raw input or validated same-payload field reference."""
+    """Read an explicit raw input or validated same-payload field reference.
+
+    A payload naming both a text and a multimodal source is ambiguous and rejected.
+    """
+    if EMBEDDING_SOURCE_KEY in payload and (
+        "embedding_text" in payload or "embedding_text_field" in payload
+    ):
+        raise ValueError("Payload has both a multimodal source and an embedding text")
     if "embedding_text" in payload:
         text = payload["embedding_text"]
         if not isinstance(text, str) or not text:
@@ -46,6 +58,22 @@ def stored_embedding_text(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def stored_embedding_input(payload: dict[str, Any]) -> MultimodalInput | None:
+    """Read a payload's multimodal source, rejecting one that also names a text input."""
+    stored_embedding_text(payload)  # Rejects an ambiguous payload.
+    return parse_embedding_source(payload)
+
+
+async def resolve_shared_embedding_input(
+    payload: dict[str, Any], *, glossary_store: GlossaryStore | None = None
+) -> str | MultimodalInput:
+    """Recover a multimodal source, or else the text resolve_shared_embedding_text() finds."""
+    item = stored_embedding_input(payload)
+    if item is not None:
+        return item
+    return await resolve_shared_embedding_text(payload, glossary_store=glossary_store)
+
+
 async def resolve_shared_embedding_text(
     payload: dict[str, Any], *, glossary_store: GlossaryStore | None = None
 ) -> str:
@@ -53,7 +81,10 @@ async def resolve_shared_embedding_text(
 
     Glossary definitions were truncated in Qdrant. Their complete SQLite row
     is usable only when every embedding-bearing field still matches the point.
+    A multimodal source has no text equivalent, so it is rejected.
     """
+    if EMBEDDING_SOURCE_KEY in payload:
+        raise ValueError("Payload has a multimodal embedding source, not text")
     text = stored_embedding_text(payload)
     if text is not None:
         return text

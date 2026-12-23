@@ -1,5 +1,6 @@
 """Explicit identity of one dense embedding space."""
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -7,7 +8,21 @@ from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from vector_core.config import normalize_modalities
 from vector_core.embeddings.cache import EMBEDDING_PREPROCESSING_VERSION
+
+
+def _preprocessing_copy(value: object) -> dict[str, Any] | None:
+    """A private JSON copy, so mutating the caller's dict cannot change an identity."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("Embedding media preprocessing must be an object or None")
+    try:
+        copied: dict[str, Any] = json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise ValueError("Embedding media preprocessing must be JSON") from error
+    return copied
 
 
 @dataclass(frozen=True)
@@ -41,6 +56,9 @@ class EmbeddingIdentity:
     query_request_instruction: str | None = None
     document_request_instruction: str | None = None
     dimensions_param: int | None = None
+    supported_modalities: tuple[str, ...] = ("text",)
+    # Unhashable, so left out of the hash; equality still compares it.
+    media_preprocessing: dict[str, Any] | None = dataclasses.field(default=None, hash=False)
 
     def __post_init__(self) -> None:  # noqa: PLR0912 - validate persisted identity at the boundary
         if not isinstance(self.model, str) or not isinstance(self.endpoint, str):
@@ -103,6 +121,12 @@ class EmbeddingIdentity:
                 )
         elif self.tokenizer_implementation is not None or self.tokenizer_version is not None:
             raise ValueError("Tokenizer implementation/version identity is only used for token IDs")
+        object.__setattr__(
+            self, "supported_modalities", normalize_modalities(self.supported_modalities)
+        )
+        object.__setattr__(
+            self, "media_preprocessing", _preprocessing_copy(self.media_preprocessing)
+        )
         endpoint = self.endpoint.rstrip("/")
         parsed = urlsplit(endpoint)
         if "@" in parsed.netloc:
@@ -131,13 +155,18 @@ class EmbeddingIdentity:
             ("query_request_instruction", None),
             ("document_request_instruction", None),
             ("dimensions_param", None),
+            ("supported_modalities", ("text",)),
+            ("media_preprocessing", None),
         ):
             if value[field] == default:
                 value.pop(field)
         return value
 
     def document_identity_dict(self) -> dict[str, Any]:
-        """Return only the fields that affect stored document vectors."""
+        """Return only the fields that affect stored document vectors.
+
+        Modalities are excluded: enabling images leaves existing text vectors valid.
+        """
         value = self.to_dict()
         for field in (
             "query_prefix",
@@ -146,6 +175,8 @@ class EmbeddingIdentity:
             "profile",
             "tokenizer_implementation",
             "tokenizer_version",
+            "supported_modalities",
+            "media_preprocessing",
         ):
             value.pop(field, None)
         # Without a namespace, only the endpoint tells two deployments apart.
@@ -157,6 +188,9 @@ class EmbeddingIdentity:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "EmbeddingIdentity":
         return cls(**value)
+
+    def supports_modality(self, modality: str) -> bool:
+        return modality in self.supported_modalities
 
     @property
     def fingerprint(self) -> str:

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -28,6 +29,7 @@ from vector_core.config import (
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.identity import EmbeddingIdentity
+from vector_core.embeddings.media import MediaStore
 from vector_core.settings import VectorCoreSettings, settings
 from vector_core.storage.embedding_migration import (
     EmbeddingMigrationError,
@@ -39,6 +41,7 @@ from vector_core.storage.embedding_migration import (
     list_embedding_generations,
     plan_embedding_migration,
     prune_embedding_generations,
+    referenced_media,
     rollback_embedding_migration,
     run_embedding_migration,
 )
@@ -62,6 +65,10 @@ def _emit(args: argparse.Namespace, data: Any, lines: Sequence[str]) -> None:
 
 def _redact_url(url: str) -> str:
     return re.sub(r"//[^/?#]*@", "//<redacted>@", url)
+
+
+def _modalities_text(value: Any) -> Any:
+    return ",".join(value) if isinstance(value, (list, tuple)) else value
 
 
 # Configuration
@@ -155,6 +162,7 @@ def _profile_list(args: argparse.Namespace) -> int:
             "model": fields.get("embedding_model"),
             "dim": fields.get("embedding_dim"),
             "input_encoding": fields.get("embedding_input_encoding"),
+            "modalities": _modalities_text(fields.get("embedding_modalities")),
             "url": _redact_url(url) if isinstance(url, str) else None,
             "cache_namespace": fields.get("embedding_cache_namespace"),
             "api_key": "<set>" if fields.get("embedding_api_key") else None,
@@ -230,7 +238,10 @@ def _identity_data(identity: EmbeddingIdentity | None) -> dict[str, Any] | None:
 def _identity_text(identity: EmbeddingIdentity | None) -> str:
     if identity is None:
         return "unknown"
-    return f"{identity.model} dim={identity.dimension} doc={identity.document_fingerprint[:12]}"
+    text = f"{identity.model} dim={identity.dimension} doc={identity.document_fingerprint[:12]}"
+    if identity.supported_modalities != ("text",):
+        text += f" modalities={','.join(identity.supported_modalities)}"
+    return text
 
 
 def _generation_data(info: GenerationInfo) -> dict[str, Any]:
@@ -283,6 +294,11 @@ def _warn_plan(plan: MigrationPlan) -> None:
         )
     if plan.missing_sources:
         _note(f"warning: {plan.missing_sources} sources have no recoverable text")
+    if plan.dormant_media_sources:
+        _note(
+            f"warning: the target model cannot embed {plan.dormant_media_sources} media sources; "
+            "they are kept without dense vectors until a capable model is migrated to"
+        )
     if plan.model_info and not plan.model_info.get("model_available", True):
         _note(f"warning: the backend does not list model {plan.target_identity.model!r}")
 
@@ -300,6 +316,7 @@ async def _plan(args: argparse.Namespace) -> int:
         f"needs migration: {'yes' if plan.needs_migration else 'no'}",
         f"sources: {plan.total_sources} ({plan.total_chars} characters, "
         f"{plan.missing_sources} missing text)",
+        f"media sources: {plan.media_sources} ({plan.dormant_media_sources} dormant in target)",
         f"resumable: {plan.resumable_collection or '-'} ({plan.resumable_sources} copied)",
     ]
     if plan.model_info is not None:
@@ -346,7 +363,8 @@ def _emit_result(args: argparse.Namespace, result: MigrationResult) -> None:
             f"{result.logical_name}: {result.state} {result.target_collection} "
             f"({_identity_text(result.identity)}, epoch {result.epoch})",
             f"embedded {result.embedded_sources}, reused {result.reused_sources}, "
-            f"deleted {result.deleted_sources}",
+            f"deleted {result.deleted_sources}"
+            + (f", dormant {result.dormant_sources}" if result.dormant_sources else ""),
         ],
     )
 
@@ -417,6 +435,29 @@ async def _prune(args: argparse.Namespace) -> int:
         [f"{verb}: {_generation_text(info).strip()}" for info in pruned] or ["nothing to prune"],
     )
     if pruned and not args.apply:
+        _note("Dry run. Pass --apply to delete.")
+    return 0
+
+
+# Media
+
+
+async def _media_gc(args: argparse.Namespace) -> int:
+    async with _open_storage(args) as storage:
+        referenced = await referenced_media(storage)
+    store = MediaStore((args.data_dir or settings.shared_data_dir).expanduser() / "media")
+    result = store.gc(referenced, min_age_days=args.days, dry_run=not args.apply)
+    verb = "deleted" if args.apply else "would delete"
+    _emit(
+        args,
+        {"root": store.root, "applied": args.apply, **asdict(result)},
+        [
+            f"{store.root}: {verb} {len(result.deleted)} of {result.total_blobs} blobs "
+            f"({result.freed_bytes} bytes); {result.referenced} referenced, "
+            f"{result.kept_recent} unreferenced but newer than {args.days:g} days"
+        ],
+    )
+    if result.deleted and not args.apply:
         _note("Dry run. Pass --apply to delete.")
     return 0
 
@@ -494,6 +535,13 @@ def _integer(minimum: int) -> Callable[[str], int]:
         return value
 
     return integer
+
+
+def _days(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative finite number")
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915
@@ -577,6 +625,15 @@ def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     which = sub.add_mutually_exclusive_group(required=True)
     which.add_argument("--namespace", metavar="NS", help="'' selects untagged entries")
     which.add_argument("--all", action="store_true")
+
+    media = commands.add_parser("media", help="manage stored media")
+    medias = media.add_subparsers(dest="subcommand", required=True)
+    sub = add(medias, "gc", _media_gc, "delete media no collection references", qdrant, apply)
+    sub.allow_abbrev = False
+    sub.add_argument(
+        "--days", type=_days, default=7.0, metavar="N", help="minimum blob age; default: 7"
+    )
+    sub.add_argument("--data-dir", type=Path, metavar="PATH", help="shared data directory")
     return parser
 
 

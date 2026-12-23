@@ -12,7 +12,7 @@ Provides:
 - Hash registry for document tracking
 """
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 # Main exports for convenience
 from vector_core.config import (
@@ -30,6 +30,7 @@ from vector_core.embeddings.client import (
     EmbeddingClient,
     EmbeddingInputRejectedError,
     EmbeddingInputTooLongError,
+    EmbeddingModalityError,
     EmbeddingRequestTooLargeError,
     EmbeddingServiceError,
     EmbeddingSpan,
@@ -37,6 +38,20 @@ from vector_core.embeddings.client import (
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
+from vector_core.embeddings.media import (
+    EMBEDDING_DORMANT_KEY,
+    EMBEDDING_SOURCE_KEY,
+    ImagePart,
+    MediaStore,
+    MediaStoreGCResult,
+    MultimodalInput,
+    NormalizedImage,
+    TextPart,
+    build_embedding_source,
+    extract_media_shas,
+    normalize_image,
+    parse_embedding_source,
+)
 from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
 from vector_core.errors import (
     CollectionError,
@@ -149,6 +164,7 @@ from vector_core.storage import (
     rollback_embedding_migration,
     run_embedding_migration,
 )
+from vector_core.storage.embedding_sources import resolve_shared_embedding_input
 from vector_core.utils.async_helpers import (
     AsyncSingleton,
     SingletonInitError,
@@ -209,6 +225,21 @@ __all__ = [
     "GlobalVocabulary",
     "SparseVectorizer",
     "SparseVector",
+    # Multimodal embeddings
+    "EmbeddingModalityError",
+    "TextPart",
+    "ImagePart",
+    "MultimodalInput",
+    "NormalizedImage",
+    "MediaStore",
+    "MediaStoreGCResult",
+    "normalize_image",
+    "build_embedding_source",
+    "parse_embedding_source",
+    "extract_media_shas",
+    "EMBEDDING_SOURCE_KEY",
+    "EMBEDDING_DORMANT_KEY",
+    "resolve_shared_embedding_input",
     # Facts
     "FactStore",
     "FactIndexer",

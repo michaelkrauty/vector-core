@@ -52,6 +52,12 @@ extra:
 pip install -e . --group dev   # pip 25.1+
 ```
 
+Image normalization for multimodal embeddings needs Pillow, from the `media` extra:
+
+```bash
+pip install "vector-core[media] @ git+https://github.com/michaelkrauty/vector-core.git"
+```
+
 For use as a local dependency in another project (e.g., with uv):
 
 ```toml
@@ -105,6 +111,12 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_DIMENSIONS_PARAM` | `None` | Request body `dimensions`, for backends that can shorten vectors |
 | `VECTOR_EMBEDDING_AUTO_MIGRATE` | `always` | Whether a server may re-embed an index when it binds: `always`, `auto` (up to the limit below) or `never` |
 | `VECTOR_EMBEDDING_INLINE_MIGRATION_MAX_POINTS` | `500` | Largest index `auto` migrates |
+| `VECTOR_EMBEDDING_MODALITIES` | `text` | Comma-separated input modalities of the model: `text` or `text,image` |
+| `VECTOR_EMBEDDING_MEDIA_MAX_PIXELS` | `1003520` | Pixel budget of normalized images |
+| `VECTOR_EMBEDDING_MEDIA_MAX_DIMENSION` | `4096` | Longest side of normalized images |
+| `VECTOR_EMBEDDING_MEDIA_FORMAT` | `jpeg` | Encoding of normalized images: `jpeg` or `png` |
+| `VECTOR_EMBEDDING_MEDIA_JPEG_QUALITY` | `90` | JPEG quality of normalized images |
+| `VECTOR_EMBEDDING_VISUAL_QUERY_INSTRUCTION` | empty | Request body `instruction` for multimodal queries; empty uses the query instruction |
 
 All processes using the same endpoint, model, and cache directory must use the
 same nonzero `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` value. During a rolling
@@ -163,6 +175,8 @@ Profile keys are the `VECTOR_EMBEDDING_*` settings in lower case without the pre
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VECTOR_SHARED_DATA_DIR` | `~/.local/share/vector-core` | Directory for persistent shared data (glossary.db, facts.db) |
+
+Stored images live under `media/` in the shared data directory, not the cache, because migrations re-embed from them.
 
 ### Indexing
 
@@ -331,6 +345,41 @@ vector-core-embed cache purge --namespace small-v1        # dry run; --apply del
 ```
 
 Rollback embeds only points added or changed since the migration and needs no profile if there are none. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration. Every command accepts `--json`.
+
+### Multimodal embeddings
+
+A profile with `modalities = ["text", "image"]` embeds inputs made of text and images. Images are normalized (EXIF orientation applied, transparency flattened onto white, downscaled within the pixel and dimension limits, re-encoded) and stored by SHA-256 digest in a `MediaStore`:
+
+```python
+from vector_core import (
+    EMBEDDING_SOURCE_KEY, EmbeddingClient, ImagePart, MediaStore, MultimodalInput,
+    TextPart, build_embedding_source, normalize_image,
+)
+
+client = EmbeddingClient.from_settings(settings)
+image = MediaStore().put_normalized(normalize_image(path, **client.media_preprocessing))
+item = MultimodalInput((TextPart("a caption"), image))
+vector = await client.embed_multimodal_single_cached(item)
+payload = {EMBEDDING_SOURCE_KEY: build_embedding_source(item), ...}
+
+# Query images need not be stored:
+query = normalize_image(upload, **client.media_preprocessing)
+part = ImagePart(query.sha256, query.mime)
+vector = await client.embed_multimodal_single(
+    MultimodalInput((part,)), is_query=True, inline_bytes={query.sha256: query.data}
+)
+```
+
+Each input is sent as one request whose `input` holds a `content` list of `text` and `image_url` (base64 data URL) parts. Chat-template control tokens are removed from text parts, and a client without image support, or one sending token IDs, raises `EmbeddingModalityError`. Enabling images does not change `document_fingerprint`, so existing text indexes stay valid; `migrate` then embeds any dormant media sources.
+
+Points that keep their `embedding_source` payload survive model swaps. Migrating to a model that cannot embed one of their modalities copies them without a dense vector and marks them `embedding_dormant`; migrating back to a capable model embeds them again. `plan` reports how many media sources a migration would leave dormant.
+
+```bash
+vector-core-embed media gc          # dry run: unreferenced blobs older than 7 days
+vector-core-embed media gc --apply  # delete them
+```
+
+Garbage collection keeps every blob referenced by any collection, including retained and building generations, and any blob younger than `--days`.
 
 ### Sparse index recovery
 
