@@ -1,5 +1,7 @@
 """Tests for vector-core utility functions."""
 
+from uuid import UUID
+
 from vector_core.storage.qdrant import generate_collection_name, generate_point_id
 
 
@@ -70,12 +72,11 @@ class TestGeneratePointId:
         assert isinstance(point_id, str)
         assert len(point_id) == 36  # UUID format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
         # Must be valid UUID format
-        from uuid import UUID
         UUID(point_id)  # Raises if not valid UUID
 
     def test_consistent_across_key_formats(self):
         """Same logical key always produces same ID."""
-        # Common key formats used in codesearch
+        # A common key format for files of code
         id1 = generate_point_id("file:/path/to/code.py:0")
         id2 = generate_point_id("file:/path/to/code.py:0")
         assert id1 == id2

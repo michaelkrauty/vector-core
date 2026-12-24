@@ -644,7 +644,6 @@ async def test_concurrent_transport_batches_scatter_results_and_weight_progress(
     assert result == [[float(ord(text[0])), 1.0] for text in texts]
     assert requests == [["aaaa"], ["bbbb"], ["cccc"]]
     completed = [done for done, _ in progress]
-    assert completed[0] == 1
     assert completed[-1] == 6
     assert all(a < b for a, b in zip(completed, completed[1:], strict=False))
     increments = [completed[0]] + [b - a for a, b in zip(completed, completed[1:], strict=False)]

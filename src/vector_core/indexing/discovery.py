@@ -4,7 +4,7 @@ import logging
 import os
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 
 import pathspec
 
@@ -49,11 +49,13 @@ def _load_gitignore(root: Path) -> pathspec.GitIgnoreSpec | None:
     return _load_ignore_spec(root / ".gitignore")
 
 
+# Ignore specs from the root down, each with the prefix its directory adds to
+# paths relative to the root ("" or "docs/api/")
+_IgnoreSpecs = list[tuple[str, pathspec.GitIgnoreSpec]]
+
+
 def _is_ignored(
-    abs_path: Path,
-    rel_to_root: str,
-    specs: list[tuple[Path, pathspec.GitIgnoreSpec]],
-    exclude_spec: pathspec.GitIgnoreSpec | None,
+    rel_path: str, specs: _IgnoreSpecs, exclude_spec: pathspec.GitIgnoreSpec | None
 ) -> bool:
     """Decide whether a file is excluded by the accumulated ignore specs.
 
@@ -63,15 +65,11 @@ def _is_ignored(
     ``.git/info/exclude``. Each spec is matched relative to its own base directory, so
     a directory pattern such as ``build/`` still matches files nested beneath it.
     """
-    if exclude_spec is not None and exclude_spec.match_file(rel_to_root):
+    if exclude_spec is not None and exclude_spec.match_file(rel_path):
         return True
     # Deepest spec first: the most specific ignore file takes precedence.
-    for base, spec in reversed(specs):
-        try:
-            rel = str(abs_path.relative_to(base))
-        except ValueError:
-            continue
-        result = spec.check_file(rel)
+    for prefix, spec in reversed(specs):
+        result = spec.check_file(rel_path[len(prefix) :])
         if result.include is not None:
             # include=True -> matched an ignore pattern; include=False -> negation.
             return result.include
@@ -128,22 +126,14 @@ class FileDiscovery:
             ignore_filenames = (ignore_filenames,)
         self.ignore_filenames = tuple(ignore_filenames)
 
-    def _dir_ignore_specs(
-        self, directory: Path
-    ) -> list[tuple[Path, pathspec.GitIgnoreSpec]]:
+    def _ignore_specs(self, directory: Path, prefix: str) -> _IgnoreSpecs:
         """Ignore specs defined directly in ``directory`` (e.g. its own .gitignore)."""
         if not self.respect_gitignore:
             return []
-        specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
-        for name in self.ignore_filenames:
-            spec = _load_ignore_spec(directory / name)
-            if spec is not None:
-                specs.append((directory, spec))
-        return specs
+        loaded = [_load_ignore_spec(directory / name) for name in self.ignore_filenames]
+        return [(prefix, spec) for spec in loaded if spec is not None]
 
-    def _root_ignore_specs(
-        self, root: Path
-    ) -> list[tuple[Path, pathspec.GitIgnoreSpec]]:
+    def _root_ignore_specs(self, root: Path) -> _IgnoreSpecs:
         """Root-level specs: ``.git/info/exclude`` (lowest precedence), then ignore files.
 
         The user's global ``core.excludesFile`` is intentionally not consulted, so that
@@ -151,12 +141,9 @@ class FileDiscovery:
         """
         if not self.respect_gitignore:
             return []
-        specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
         info_exclude = _load_ignore_spec(root / ".git" / "info" / "exclude")
-        if info_exclude is not None:
-            specs.append((root, info_exclude))
-        specs.extend(self._dir_ignore_specs(root))
-        return specs
+        specs = [("", info_exclude)] if info_exclude is not None else []
+        return specs + self._ignore_specs(root, "")
 
     def _walk(  # noqa: PLR0912
         self, root: Path
@@ -169,59 +156,58 @@ class FileDiscovery:
         accumulated from the root down to each file, with git's "deeper overrides
         shallower" precedence. Also handles hidden-file and symlink skipping,
         extension filtering, and size limits.
+
+        The order is that of a top-down ``os.walk``: a directory's files, then its
+        subdirectories. Not following symlinks prevents infinite loops.
         """
         exclude_spec = (
             pathspec.GitIgnoreSpec.from_lines(self.exclude_patterns)
             if self.exclude_patterns
             else None
         )
-        # Accumulated specs per directory, ordered root -> deep (shared by reference
-        # when a directory adds none of its own).
-        specs_by_dir: dict[Path, list[tuple[Path, pathspec.GitIgnoreSpec]]] = {}
-
-        # followlinks=False prevents infinite loops from symlinks pointing to parents.
-        for dirpath, dirs, files in os.walk(root, followlinks=False):
-            current_path = Path(dirpath)
-            rel_root = current_path.relative_to(root)
-
-            if current_path == root:
-                current_specs = self._root_ignore_specs(root)
+        # Directories to visit, each with its path prefix and its parent's specs
+        pending: list[tuple[Path, str, _IgnoreSpecs]] = [(root, "", [])]
+        while pending:
+            directory, prefix, specs = pending.pop()
+            try:
+                with os.scandir(directory) as scan:
+                    entries = list(scan)
+            except OSError:
+                continue
+            if prefix:
+                specs = specs + self._ignore_specs(directory, prefix)
             else:
-                parent_specs = specs_by_dir.get(current_path.parent, [])
-                local = self._dir_ignore_specs(current_path)
-                current_specs = parent_specs + local if local else parent_specs
-            specs_by_dir[current_path] = current_specs
+                specs = self._root_ignore_specs(root)
 
-            # Prune directories by name only (always-excluded, dot dirs, symlinks).
-            # Ignore files are NOT used to prune directories: matching happens at file
-            # level, preserving historical behavior (a deeper "!dir/keep" can still
-            # re-include a file under an otherwise-ignored directory).
-            dirs[:] = [
-                d
-                for d in dirs
-                if d not in self.ALWAYS_EXCLUDE
-                and not d.startswith(".")
-                and not (current_path / d).is_symlink()
-            ]
-
-            for filename in files:
-                if filename.startswith("."):
-                    continue
-                file_path = current_path / filename
-                if file_path.is_symlink():
-                    continue
-                if self.extensions and file_path.suffix.lower() not in self.extensions:
-                    continue
-                rel_path = str(rel_root / filename)
-                if _is_ignored(file_path, rel_path, current_specs, exclude_spec):
-                    continue
+            subdirectories: list[tuple[Path, str, _IgnoreSpecs]] = []
+            for entry in entries:
                 try:
-                    stat = file_path.stat()
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    if entry.is_dir():
+                        # Ignore files are NOT used to prune directories: matching happens
+                        # at file level, preserving historical behavior (a deeper
+                        # "!dir/keep" can still re-include a file under an
+                        # otherwise-ignored directory).
+                        if entry.name not in self.ALWAYS_EXCLUDE:
+                            path = Path(entry.path)
+                            subdirectories.append((path, f"{prefix}{entry.name}/", specs))
+                        continue
+                    if (
+                        self.extensions
+                        and PurePath(entry.name).suffix.lower() not in self.extensions
+                    ):
+                        continue
+                    rel_path = prefix + entry.name
+                    if _is_ignored(rel_path, specs, exclude_spec):
+                        continue
+                    stat = entry.stat()
                 except OSError:
                     continue
                 if stat.st_size == 0 or stat.st_size > self.max_size_bytes:
                     continue
-                yield file_path, rel_path, stat
+                yield Path(entry.path), rel_path, stat
+            pending.extend(reversed(subdirectories))
 
     def discover(
         self,

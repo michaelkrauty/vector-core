@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import logging
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -11,8 +12,9 @@ import httpx
 import pytest
 from qdrant_client import AsyncQdrantClient
 
-from vector_core.embeddings.client import EmbeddingClient
+from vector_core.embeddings.client import EmbeddingClient, EmbeddingInputRejectedError
 from vector_core.embeddings.identity import EmbeddingIdentity
+from vector_core.errors import CircuitBreakerOpenError, EmbeddingServiceError
 from vector_core.settings import settings
 from vector_core.storage.embedding_migration import ensure_embedding_collection
 from vector_core.storage.qdrant import QdrantStorage
@@ -54,6 +56,62 @@ def test_credentials_remain_distinct_embedding_spaces() -> None:
     assert len({identity.fingerprint for identity in identities}) == len(identities)
     assert "endpoint_auth_fingerprint" not in identities[0].to_dict()
     assert EmbeddingIdentity.from_dict(identities[0].to_dict()) == identities[0]
+
+
+@pytest.mark.parametrize("failure", [401, 422, 500, 503, httpx.ConnectError, httpx.ReadError])
+@pytest.mark.parametrize(
+    ("base_url", "secret"),
+    [
+        ("http://user:url-secret@example.invalid", "url-secret"),
+        ("http://user:url%2Fsecret@example.invalid", "url/secret"),
+        ("http://user:url secret@example.invalid", "url secret"),
+        ("http://example.invalid?key=url-secret", "key=url-secret"),
+    ],
+)
+async def test_errors_do_not_show_credentials(
+    base_url: str,
+    secret: str,
+    failure: int | type[httpx.RequestError],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if isinstance(failure, int):
+            return httpx.Response(failure, text=f"Not valid: key-secret or {secret}")
+        raise failure(f"failed at {request.url}", request=request)
+
+    client = EmbeddingClient(
+        base_url=base_url,
+        api_key="key-secret",
+        model="model",
+        dim=3,
+        global_concurrency=0,
+        query_retry_timeout=0.05,
+    )
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr("vector_core.embeddings.client._INITIAL_RETRY_DELAY", 0.01)
+    caplog.set_level(logging.DEBUG)
+    try:
+        for call in (client.embed_single("text", role="query"), client.discover_model_info()):
+            with pytest.raises((EmbeddingServiceError, EmbeddingInputRejectedError)) as error:
+                await call
+            assert "secret" not in f"{error.value} {vars(error.value)}"
+        while client._circuit_open_until is None:
+            client._record_failure()
+        with pytest.raises(CircuitBreakerOpenError, match="example.invalid") as error:
+            await client.embed_single("text", role="query")
+        assert "secret" not in f"{error.value} {vars(error.value)}"
+    finally:
+        await client.close()
+    ours = [record for record in caplog.records if record.name.startswith("vector_core")]
+    assert ours and not any("secret" in record.getMessage() for record in ours)
+
+
+def test_short_password_leaves_messages_readable() -> None:
+    client = EmbeddingClient(
+        base_url="http://user:a@example.invalid", api_key="sk-a-long", global_concurrency=0
+    )
+    assert client._redact("a bad key: sk-a-long") == "<redacted> bad key: <redacted>"
 
 
 @pytest.mark.parametrize("fingerprint", ["private-user:private-password", "g" * 64, "abc"])

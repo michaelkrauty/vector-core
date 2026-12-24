@@ -4,7 +4,8 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Awaitable, Callable, Generic, TypeVar
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, Generic, TypeVar, cast
 
 T = TypeVar("T")
 
@@ -145,7 +146,9 @@ class AsyncSingleton(Generic[T]):
         elapsed = time.monotonic() - self._error_timestamp
         return elapsed >= self._recovery_delay
 
-    async def get(self, factory: Callable[[], T | Awaitable[T]]) -> T:
+    async def get(  # noqa: PLR0912
+        self, factory: Callable[[], T | Awaitable[T]]
+    ) -> T:
         """
         Get or create the singleton instance.
 
@@ -205,7 +208,7 @@ class AsyncSingleton(Generic[T]):
                         self._instance = instance
                         self._initialized = True
                     logger.debug(f"Initialized singleton '{self._name}'")
-                    return instance
+                    return cast(T, instance)
                 except self._retry_exceptions as e:
                     last_error = e
                     if attempt < self._max_retries:
@@ -347,13 +350,13 @@ def clear_init_locks() -> None:
 
     Useful for testing to reset state between test runs.
     """
-    global _init_locks
+    global _init_locks  # noqa: PLW0603
     with _init_lock_creation_lock:
         _init_locks = {}
 
 
 def sync_cleanup_wrapper(
-    cleanup_coro: Callable[[], Awaitable[None]],
+    cleanup_coro: Callable[[], Coroutine[Any, Any, None]],
     singletons: list["AsyncSingleton"],
 ) -> None:
     """

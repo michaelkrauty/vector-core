@@ -5,7 +5,8 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +22,7 @@ from qdrant_client.models import (
     PayloadSchemaType,
     PointIdsList,
     PointStruct,
+    Record,
     ScoredPoint,
     SparseVectorParams,
     VectorParams,
@@ -31,6 +33,7 @@ from qdrant_client.models import (
 )
 
 from vector_core.embeddings.sparse import SparseVector
+from vector_core.errors import public_url
 from vector_core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -54,7 +57,7 @@ def generate_collection_name(identifier: str, prefix: str = "vc") -> str:
     Generate deterministic collection name from identifier.
 
     If settings.collection_name is set, returns that value directly
-    (for unified servers like mcp-notes/mcp-docs sharing a collection).
+    (for servers that share one collection).
 
     Args:
         identifier: Unique identifier (e.g., absolute path)
@@ -101,6 +104,12 @@ def generate_point_id(key: str) -> str:
     return f"{hex_str[:8]}-{hex_str[8:12]}-{hex_str[12:16]}-{hex_str[16:20]}-{hex_str[20:]}"
 
 
+def sparse_indices(record: Record) -> list[int] | None:
+    """The indices of a record's sparse vector, or None if it has none or was read without it."""
+    vector = record.vector.get("sparse") if isinstance(record.vector, dict) else None
+    return vector.indices if isinstance(vector, QdrantSparseVector) else None
+
+
 class QdrantStorage:
     """
     Qdrant storage with hybrid dense+sparse vectors.
@@ -140,6 +149,8 @@ class QdrantStorage:
         self.embedding_dim = settings.embedding_dim if embedding_dim is None else embedding_dim
         self.timeout = timeout or settings.qdrant_operation_timeout
         self._client: AsyncQdrantClient | None = None
+        # The tasks that close replaced clients, each with the event that ends its wait
+        self._retiring: dict[asyncio.Task[None], asyncio.Event] = {}
         self._health_check_interval = health_check_interval
         self._last_health_check: float = 0.0
         self._healthy = False
@@ -168,18 +179,28 @@ class QdrantStorage:
         if now - self._last_health_check >= self._health_check_interval:
             if not await self.check_health():
                 # Connection unhealthy - force reconnect
-                logger.warning(f"Qdrant health check failed, reconnecting to {self.url}")
+                url = public_url(self.url)
+                logger.warning(f"Qdrant health check failed, reconnecting to {url}")
                 await self._reconnect()
 
         return self._client
 
+    async def _retire(self, client: AsyncQdrantClient, now: asyncio.Event) -> None:
+        """Close a replaced client once every request it still serves has timed out, or ``now``."""
+        try:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(now.wait(), self.timeout)
+        finally:
+            with suppress(Exception):
+                await client.close()
+
     async def _reconnect(self) -> None:
-        """Close and recreate the client connection."""
+        """Replace the client connection, letting requests on the old one finish."""
         if self._client:
-            try:
-                await self._client.close()
-            except Exception as e:
-                logger.debug(f"Error closing stale Qdrant connection: {e}")
+            now = asyncio.Event()
+            task = asyncio.create_task(self._retire(self._client, now))
+            self._retiring[task] = now
+            task.add_done_callback(self._retiring.pop)
             self._client = None
         self._healthy = False
         self._last_health_check = 0.0
@@ -224,12 +245,19 @@ class QdrantStorage:
         return self._healthy
 
     async def close(self) -> None:
-        """Close the Qdrant client."""
-        if self._client:
-            await self._client.close()
-            self._client = None
+        """Close the Qdrant client, and any it replaced."""
+        if client := self._client:
+            await client.close()
+            if self._client is client:  # Another task may have replaced it meanwhile.
+                self._client = None
         self._healthy = False
         self._last_health_check = 0.0
+        # Those replaced in an event loop that has ended cannot be closed any more.
+        loop = asyncio.get_running_loop()
+        while tasks := [task for task in self._retiring if task.get_loop() is loop]:
+            for task in tasks:
+                self._retiring[task].set()
+            await asyncio.wait(tasks)
 
     async def collection_exists(self, name: str) -> bool:
         """Check if collection exists."""
@@ -238,12 +266,14 @@ class QdrantStorage:
             collections = await client.get_collections()
             return any(c.name == name for c in collections.collections)
         except httpx.ConnectError as e:
+            url = public_url(self.url)
             raise QdrantConnectionError(
-                f"Cannot connect to Qdrant at {self.url}. Ensure Qdrant is running. Error: {e}"
+                f"Cannot connect to Qdrant at {url}. Ensure Qdrant is running. Error: {e}"
             ) from e
         except Exception as e:
             if "connect" in str(e).lower() or "refused" in str(e).lower():
-                raise QdrantConnectionError(f"Qdrant connection failed at {self.url}: {e}") from e
+                url = public_url(self.url)
+                raise QdrantConnectionError(f"Qdrant connection failed at {url}: {e}") from e
             raise
 
     async def create_collection(
@@ -317,7 +347,7 @@ class QdrantStorage:
             collection: Collection name
             point_id: Point ID (int or str). Use generate_point_id() for safe IDs.
             dense_vector: Dense embedding vector
-            sparse_vector: Sparse TF-IDF vector
+            sparse_vector: Sparse keyword vector
             payload: Point payload/metadata
         """
         client = await self._get_client()
@@ -405,6 +435,8 @@ class QdrantStorage:
         collection: str,
         field: str,
         value: Any,
+        *,
+        conditions: Sequence[Condition] = (),
     ) -> None:
         """
         Delete points matching a filter condition.
@@ -413,6 +445,7 @@ class QdrantStorage:
             collection: Collection name
             field: Payload field to filter on
             value: Value to match
+            conditions: Further conditions the points must match
         """
         client = await self._get_client()
 
@@ -421,6 +454,7 @@ class QdrantStorage:
             points_selector=Filter(
                 must=[
                     FieldCondition(key=field, match=MatchValue(value=value)),
+                    *conditions,
                 ],
             ),
         )
@@ -494,32 +528,52 @@ class QdrantStorage:
         """
         if max_results is None:
             max_results = settings.scroll_max_results
-        client = await self._get_client()
-
         results: list[dict[str, Any]] = []
-        offset = None
-        query_filter = Filter(must=list(filter_conditions)) if filter_conditions else None
+        async for record in self.scroll_records(
+            collection, filter_conditions, payload_fields=payload_fields, limit=limit
+        ):
+            if record.payload:
+                results.append(dict(record.payload))
+                # Check if we've reached the limit (0 = unlimited)
+                if max_results and len(results) >= max_results:
+                    break
+        return results
 
+    async def scroll_records(
+        self,
+        collection: str,
+        filter_conditions: Sequence[Condition] | None = None,
+        *,
+        payload_fields: list[str] | None = None,
+        with_vectors: list[str] | bool = False,
+        limit: int = 1000,
+    ) -> AsyncIterator[Record]:
+        """
+        Iterate over all points matching a filter, with their IDs and chosen vectors.
+
+        Args:
+            collection: Collection name
+            filter_conditions: Optional filter conditions
+            payload_fields: Specific payload fields to retrieve (None = all)
+            with_vectors: Names of the vectors to retrieve, or True for all
+            limit: Max points per scroll request
+        """
+        query_filter = Filter(must=list(filter_conditions)) if filter_conditions else None
+        offset = None
         while True:
-            points, offset = await client.scroll(
+            client = await self._get_client()
+            records, offset = await client.scroll(
                 collection,
                 scroll_filter=query_filter,
                 limit=limit,
                 offset=offset,
                 with_payload=payload_fields or True,
+                with_vectors=with_vectors,
             )
-
-            for point in points:
-                if point.payload:
-                    results.append(dict(point.payload))
-                    # Check if we've reached the limit (0 = unlimited)
-                    if max_results and len(results) >= max_results:
-                        return results
-
+            for record in records:
+                yield record
             if offset is None:
-                break
-
-        return results
+                return
 
     async def store_metadata(
         self,
@@ -736,7 +790,7 @@ class QdrantStorage:
         Args:
             point_id: Point ID (int or str). Use generate_point_id() for safe IDs.
             dense_vector: Dense embedding vector
-            sparse_vector: Sparse TF-IDF vector
+            sparse_vector: Sparse keyword vector
             payload: Point payload/metadata
 
         Returns:
@@ -762,9 +816,9 @@ class QdrantStorage:
         """
         Create payload indexes (idempotent).
 
-        Qdrant treats a request for an index that already exists with the same
-        schema as a no-op, so this is safe to call on every startup. A request
-        whose schema differs from the existing index rebuilds that index.
+        An index that already exists with the same schema is left alone, so this
+        is safe and cheap to call on every startup. One whose schema differs
+        from the declaration is rebuilt.
 
         Args:
             collection: Collection name
@@ -784,7 +838,11 @@ class QdrantStorage:
             ])
         """
         client = await self._get_client()
+        existing = (await client.get_collection(collection)).payload_schema
         for field_name, schema in indexes:
+            info = existing.get(field_name)
+            if info is not None and (info.params or info.data_type) == schema:
+                continue
             await client.create_payload_index(
                 collection_name=collection,
                 field_name=field_name,

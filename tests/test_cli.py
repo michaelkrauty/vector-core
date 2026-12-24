@@ -2,6 +2,9 @@
 
 import json
 import os
+import shlex
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,9 +12,10 @@ from typing import Any
 
 import pytest
 
-from vector_core import cli
+from vector_core import __version__, cli, cli_commands
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
+from vector_core.errors import EmbeddingUnavailableError
 from vector_core.storage.embedding_migration import (
     EmbeddingMigrationError,
     GenerationInfo,
@@ -20,6 +24,7 @@ from vector_core.storage.embedding_migration import (
     MigrationResult,
     _EmbedderRequiredError,
 )
+from vector_core.storage.qdrant import QdrantConnectionError
 
 OLD = EmbeddingIdentity("old-model", None, "http://old.test", 4)
 NEW = EmbeddingIdentity("new-model", None, "http://new.test", 8)
@@ -57,7 +62,9 @@ class Harness:
         return self._resource(self.storages, kwargs)
 
     def embedder(self, config: Any) -> Any:
-        return self._resource(self.embedders, {"model": config.embedding_model})
+        return self._resource(
+            self.embedders, {"model": config.embedding_model, "dim": config.embedding_dim}
+        )
 
     @staticmethod
     def _resource(made: list[Any], kwargs: dict[str, Any]) -> Any:
@@ -90,7 +97,8 @@ class Harness:
 
     async def run_migrate(self, _storage: Any, name: str, _embedder: Any, **kwargs: Any) -> Any:
         self.calls["migrate"] = kwargs
-        kwargs["progress_callback"](MigrationProgress(name, "dst", "build", 5, 10))
+        if kwargs["progress_callback"]:
+            kwargs["progress_callback"](MigrationProgress(name, "dst", "build", 5, 10))
         if self.error:
             raise self.error
         state = "built" if kwargs["build_only"] else "published"
@@ -121,13 +129,15 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Harness:
         if key.upper().startswith("VECTOR_EMBEDDING_") and key != "VECTOR_EMBEDDING_CONFIG":
             monkeypatch.delenv(key)
     fake = Harness()
-    monkeypatch.setattr(cli, "QdrantStorage", fake.storage)
-    monkeypatch.setattr(cli, "EmbeddingClient", SimpleNamespace(from_settings=fake.embedder))
-    monkeypatch.setattr(cli, "plan_embedding_migration", fake.run_plan)
-    monkeypatch.setattr(cli, "run_embedding_migration", fake.run_migrate)
-    monkeypatch.setattr(cli, "rollback_embedding_migration", fake.run_rollback)
-    monkeypatch.setattr(cli, "list_embedding_generations", fake.run_list)
-    monkeypatch.setattr(cli, "prune_embedding_generations", fake.run_prune)
+    monkeypatch.setattr(cli_commands, "QdrantStorage", fake.storage)
+    monkeypatch.setattr(
+        cli_commands, "EmbeddingClient", SimpleNamespace(from_settings=fake.embedder)
+    )
+    monkeypatch.setattr(cli_commands, "plan_embedding_migration", fake.run_plan)
+    monkeypatch.setattr(cli_commands, "run_embedding_migration", fake.run_migrate)
+    monkeypatch.setattr(cli_commands, "rollback_embedding_migration", fake.run_rollback)
+    monkeypatch.setattr(cli_commands, "list_embedding_generations", fake.run_list)
+    monkeypatch.setattr(cli_commands, "prune_embedding_generations", fake.run_prune)
     return fake
 
 
@@ -215,17 +225,20 @@ def test_profile_list_reports_an_unusable_profile(config: Path, capsys: Capture)
 
 
 def test_profile_errors(config: Path, tmp_path: Path, capsys: Capture) -> None:
-    _, err = run(capsys, "profile", "show", "zzz", "--config", config, code=1)
+    _, err = run(capsys, "profile", "show", "zzz", "--config", config, code=2)
     assert "Unknown embedding profile" in err
-    assert "unknown" in run(capsys, "profile", "show", "a", code=1)[1]
+    assert "unknown" in run(capsys, "profile", "show", "a", code=2)[1]
     missing = tmp_path / "missing.toml"
-    assert "does not exist" in run(capsys, "profile", "list", "--config", missing, code=1)[1]
+    assert "does not exist" in run(capsys, "profile", "list", "--config", missing, code=2)[1]
 
 
 def test_invalid_settings_do_not_leak_values(config: Path, capsys: Capture) -> None:
     config.write_text(CONFIG.replace("dim = 4", f'dim = "{SECRET}"'))
-    _, err = run(capsys, "profile", "show", "a", "--config", config, code=1)
-    assert "embedding_dim" in err
+    for command in ("show", "use"):
+        out, _ = run(capsys, "profile", command, "a", "--config", config, "--json", code=2)
+        error = json.loads(out)["error"]
+        assert error["code"] == "config_error"
+        assert "embedding_dim" in error["message"]
 
 
 def test_profile_use_and_unset(config: Path, capsys: Capture) -> None:
@@ -240,7 +253,7 @@ def test_profile_use_and_unset(config: Path, capsys: Capture) -> None:
     run(capsys, "profile", "unset-server", "notes", "--config", config)
     run_json(capsys, "profile", "unset-server", "docs", "--config", config)
     assert tomllib.loads(config.read_text())["servers"] == {}
-    run(capsys, "profile", "use", "zzz", "--config", config, code=1)
+    run(capsys, "profile", "use", "zzz", "--config", config, code=2)
 
 
 def test_status(harness: Harness, config: Path, capsys: Capture) -> None:
@@ -261,11 +274,19 @@ def test_plan(harness: Harness, config: Path, capsys: Capture) -> None:
     assert harness.embedders[0].model == "model-b"
     assert harness.calls["plan"]["preflight_check"] is True
     harness.plan = {"reverts_superseded": True, "missing_sources": 3}
-    out, err = run(capsys, "plan", "docs", "--no-preflight")
+    out, err = run(capsys, "plan", "docs", "--no-preflight", "--config", config)
     assert "needs migration: yes" in out
     assert "WARNING" in err
     assert "3 sources" in err
     assert harness.calls["plan"]["preflight_check"] is False
+
+
+def test_plan_without_preflight_needs_a_dimension(harness: Harness, capsys: Capture) -> None:
+    out, _ = run(capsys, "plan", "docs", "--no-preflight", "--json", code=2)
+    error = json.loads(out)["error"]
+    assert error["code"] == "invalid_input"
+    assert "dimension" in error["message"]
+    assert "plan" not in harness.calls
 
 
 def test_migrate(harness: Harness, config: Path, capsys: Capture) -> None:
@@ -283,8 +304,8 @@ def test_migrate(harness: Harness, config: Path, capsys: Capture) -> None:
 
 def test_migrate_superseded_guard(harness: Harness, capsys: Capture) -> None:
     harness.plan = {"reverts_superseded": True}
-    out, err = run(capsys, "migrate", "docs", "--json", code=1)
-    assert out == ""
+    out, err = run(capsys, "migrate", "docs", "--json", code=2)
+    assert json.loads(out)["error"]["code"] == "invalid_input"
     assert "rollback" in err
     assert "--allow-rollback" in err
     assert "migrate" not in harness.calls
@@ -294,7 +315,9 @@ def test_migrate_superseded_guard(harness: Harness, capsys: Capture) -> None:
 
 def test_migrate_failures(harness: Harness, capsys: Capture) -> None:
     harness.error = EmbeddingMigrationError("boom")
-    assert "error: boom" in run(capsys, "migrate", "docs", code=1)[1]
+    assert "Error: boom" in run(capsys, "migrate", "docs", code=1)[1]
+    out, _ = run(capsys, "migrate", "docs", "--json", code=1)
+    assert json.loads(out) == {"error": {"code": "migration_failed", "message": "boom"}}
     harness.error = KeyboardInterrupt()
     assert "resume" in run(capsys, "migrate", "docs", code=130)[1]
 
@@ -311,9 +334,9 @@ def test_rollback(harness: Harness, config: Path, capsys: Capture) -> None:
 def test_rollback_needs_embedder(harness: Harness, capsys: Capture) -> None:
     harness.error = EmbeddingMigrationError("incomplete")
     harness.error.__cause__ = _EmbedderRequiredError("needed")
-    assert "--profile" in run(capsys, "rollback", "docs", code=1)[1]
+    assert "--profile" in run(capsys, "rollback", "docs", code=2)[1]
     harness.error = EmbeddingMigrationError("other")
-    assert "error: other" in run(capsys, "rollback", "docs", code=1)[1]
+    assert "Error: other" in run(capsys, "rollback", "docs", code=1)[1]
 
 
 def test_prune(harness: Harness, capsys: Capture) -> None:
@@ -377,9 +400,211 @@ def test_cache(tmp_path: Path, capsys: Capture) -> None:
         ["cache", "purge", "--all", "--namespace", "x"],
         ["prune", "--keep", "-1"],
         ["migrate", "docs", "--batch-points", "0"],
+        ["prune", "x", "--app"],
+        ["cache", "purge", "--all", "--app"],
+        ["media", "gc", "--app"],
+        ["prune", "--include"],
+        ["--js", "status"],
     ],
 )
-def test_usage_errors(argv: list[str]) -> None:
+def test_usage_errors(argv: list[str], harness: Harness, capsys: Capture) -> None:
     with pytest.raises(SystemExit) as error:
         cli.main(argv)
     assert error.value.code == 2
+    assert harness.calls == {}
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--json", *argv])
+    assert error.value.code == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_input"
+
+
+def test_version(capsys: Capture) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--version"])
+    assert error.value.code == 0
+    assert capsys.readouterr().out == f"vector-core-embed {__version__}\n"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--json", "profile", "list"],
+        ["profile", "--json", "list"],
+        ["profile", "list", "--json"],
+    ],
+)
+def test_json_is_accepted_anywhere(argv: list[str], config: Path, capsys: Capture) -> None:
+    out, _ = run(capsys, *argv, "--config", config)
+    assert json.loads(out)["active"] == "a"
+
+
+def test_quiet_keeps_results_warnings_and_errors(harness: Harness, capsys: Capture) -> None:
+    harness.plan = {"missing_sources": 3}
+    for argv in (("-q", "migrate", "docs"), ("migrate", "docs", "--quiet")):
+        out, err = run(capsys, *argv)
+        assert "published dst" in out
+        assert err.count("\n") == 1
+        assert "3 sources have no recoverable text" in err
+        assert harness.calls["migrate"]["progress_callback"] is None
+    assert run(capsys, "-q", "prune")[1] == ""
+
+
+def test_plan_warns_about_what_would_block_publishing(harness: Harness, capsys: Capture) -> None:
+    harness.plan = {"missing_sources": 3, "invalid_lineage_sources": 2, "orphaned_fragments": 1}
+    out, err = run(capsys, "plan", "docs")
+    assert "3 missing text, 2 with invalid lineage" in out
+    assert "3 sources have no recoverable text" in err
+    assert "2 sources and 1 derived fragments have invalid lineage" in err
+
+
+def test_migrating_an_unknown_collection_is_a_usage_error(
+    harness: Harness, capsys: Capture
+) -> None:
+    harness.plan = {"source_collection": None}
+    assert "no collection named 'docs'" in run(capsys, "migrate", "docs", code=2)[1]
+    assert "migrate" not in harness.calls
+
+
+def test_failures_name_their_cause_in_json(harness: Harness, capsys: Capture) -> None:
+    for error, code in (
+        (EmbeddingUnavailableError("http://e", 0.0, "down"), "embedding_service_error"),
+        (QdrantConnectionError("down"), "qdrant_error"),
+        (RuntimeError("down"), "internal_error"),
+    ):
+        harness.error = error
+        out, err = run(capsys, "rollback", "docs", "--json", code=1)
+        assert json.loads(out) == {"error": {"code": code, "message": "down"}}
+        assert err == ""
+
+
+INVALID_ENVIRONMENT = {
+    "VECTOR_DENSE_WEIGHT": "0",
+    "VECTOR_SPARSE_WEIGHT": "0",
+    "VECTOR_EMBEDDING_API_KEY": SECRET,
+}
+
+
+def run_process(*argv: str) -> subprocess.CompletedProcess[str]:
+    """Run the command in a new process, whose environment holds invalid settings."""
+    result = subprocess.run(
+        [sys.executable, "-m", "vector_core.cli", *argv],
+        env={**os.environ, **INVALID_ENVIRONMENT},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert SECRET not in result.stdout + result.stderr
+    return result
+
+
+@pytest.mark.parametrize("argv", [["--json", "--version"], ["--help"], ["profile", "list"]])
+def test_invalid_environment_does_not_affect_commands_without_settings(argv: list[str]) -> None:
+    result = run_process(*argv)
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+@pytest.mark.parametrize("argv", [["status"], ["cache", "stats"], ["profile", "show"]])
+def test_invalid_environment_is_a_config_error(argv: list[str]) -> None:
+    problem = "At least one of dense_weight or sparse_weight must be > 0"
+    result = run_process(*argv)
+    assert (result.returncode, result.stdout) == (2, "")
+    assert problem in result.stderr
+    assert "Traceback" not in result.stderr
+
+    result = run_process("--json", *argv)
+    assert (result.returncode, result.stderr) == (2, "")
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "config_error"
+    assert problem in error["message"]
+
+
+@pytest.mark.parametrize("output", [[], ["--json"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--qdrant-api-key", SECRET, "status"],
+        ["profile", "list", "--qdrant-api-key", SECRET],
+        ["profile", "list", f"--qdrant-api-key={SECRET}"],
+        ["--qdrant-url", f"http://user:{SECRET}@q.test", "status"],
+        ["--qdrant-api-key", f"{SECRET}\\\n", "status"],  # Quoted with escapes
+    ],
+)
+def test_misplaced_credentials_are_not_quoted(
+    argv: list[str], output: list[str], capsys: Capture
+) -> None:
+    with pytest.raises(SystemExit) as stop:
+        cli.main([*output, *argv])
+    captured = capsys.readouterr()
+    assert stop.value.code == 2
+    assert "<redacted>" in captured.out + captured.err
+    assert SECRET not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    ("environment", "problem"),
+    [
+        ({"VECTOR_EMBEDDING_CONFIG": "."}, "Is a directory"),
+        ({"VECTOR_EMBEDDING_TOKENIZER_PATH": "."}, "Is a directory"),
+        (
+            {
+                "VECTOR_EMBEDDING_TOKENIZER_PATH": "broken.json",
+                "VECTOR_EMBEDDING_INPUT_ENCODING": "token_ids",
+            },
+            "tokenizer file is unusable",
+        ),
+    ],
+)
+def test_unusable_file_is_a_config_error(
+    environment: dict[str, str], problem: str, tmp_path: Path
+) -> None:
+    (tmp_path / "broken.json").write_text("{")
+    result = subprocess.run(
+        [sys.executable, "-m", "vector_core.cli", "plan", "corpus", "--json"],
+        env={**os.environ, **environment},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    error = json.loads(result.stdout)["error"]
+    assert error["code"] == "config_error"
+    assert problem in error["message"]
+
+
+@pytest.mark.parametrize("ambient", [False, True])
+def test_wrong_active_profile_does_not_matter_if_another_is_selected(
+    ambient: bool, tmp_path: Path
+) -> None:
+    config = tmp_path / "embedding.toml"
+    config.write_text(
+        'active = "wrong"\n[profiles.wrong]\nmodel = "m"\ndim = "none"\n'
+        '[profiles.right]\nmodel = "m"\ndim = 768\n'
+    )
+    environment = {**os.environ, **({"VECTOR_EMBEDDING_CONFIG": str(config)} if ambient else {})}
+    argv = ["plan", "corpus", "--no-preflight", *([] if ambient else ["--config", str(config)])]
+    argv += ["--qdrant-url", "http://127.0.0.1:1", "--json", "--profile"]
+    for profile, code in {"right": "qdrant_error", "wrong": "config_error"}.items():
+        result = subprocess.run(
+            [sys.executable, "-m", "vector_core.cli", *argv, profile],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert json.loads(result.stdout)["error"]["code"] == code
+
+
+def test_output_cannot_control_the_terminal(config: Path, capsys: Capture) -> None:
+    config.write_text(CONFIG.replace("model-a", "model\\u001b[31m-a"))
+    out, _ = run(capsys, "profile", "list", "--config", config)
+    assert "model=model-a" in out
+
+
+@pytest.mark.parametrize("argv", [["--help"], ["profile", "list"]])
+def test_closed_stdout_ends_quietly(argv: list[str]) -> None:
+    command = f"{shlex.join([sys.executable, '-m', 'vector_core.cli', *argv])} | true"
+    script = f"set -o pipefail; {command}"
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stderr) == (0, "")

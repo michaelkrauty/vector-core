@@ -22,10 +22,25 @@ from vector_core.storage.hybrid import HybridSearcher, settings
 
 
 def group(key, point_id, score=1.0, **payload):
+    payload["file"] = key
     return PointGroup(
         id=key,
         hits=[ScoredPoint(id=point_id, version=0, score=score, payload=payload)],
     )
+
+
+def payload_scroll(condition, *results):
+    """scroll() over the points the grouped results represent, by ID and the search's filter."""
+    hits = {hit.id: hit for result in results for group in result.groups for hit in group.hits}
+
+    async def scroll(collection, scroll_filter, limit, with_payload):
+        assert with_payload is True
+        selected, query_filter = scroll_filter.must
+        assert query_filter.must == [condition]
+        assert limit == len(selected.has_id)
+        return [hits[point_id] for point_id in selected.has_id], None
+
+    return scroll
 
 
 def searcher_with(client, **kwargs):
@@ -84,10 +99,11 @@ async def test_group_fusion_and_best_representative(weights):
         ]
     )
     client = Mock()
+    condition = FieldCondition(key="project", match=MatchValue(value="test"))
     client.query_points_groups = AsyncMock(side_effect=[dense, sparse])
+    client.scroll = payload_scroll(condition, dense, sparse)
     client.query_points = AsyncMock()
     searcher = searcher_with(client, dense_weight=weights[0], sparse_weight=weights[1])
-    condition = FieldCondition(key="project", match=MatchValue(value="test"))
     results = await searcher.search(
         "chunks",
         [1.0],
@@ -99,7 +115,7 @@ async def test_group_fusion_and_best_representative(weights):
     )
     assert len(results) == 2
     by_id = {result.id: result for result in results}
-    assert by_id[20].payload == {"title": "sparse b"}
+    assert by_id[20].payload == {"title": "sparse b", "file": "b"}
     assert by_id[20].score == pytest.approx(weights[0] / 62 + weights[1] / 61)
     a_id = 10 if weights[0] == weights[1] else 21
     assert by_id[a_id].score == pytest.approx(weights[0] / 61 + weights[1] / 62)
@@ -128,9 +144,11 @@ async def test_group_fusion_and_best_representative(weights):
 )
 async def test_grouped_one_sided_filter_and_limit(using, weights):
     client = Mock()
-    client.query_points_groups = AsyncMock(return_value=GroupsResult(groups=[group("a", 7)]))
-    searcher = searcher_with(client, dense_weight=weights[0], sparse_weight=weights[1])
     condition = FieldCondition(key="project", match=MatchValue(value="test"))
+    found = GroupsResult(groups=[group("a", 7)])
+    client.query_points_groups = AsyncMock(return_value=found)
+    client.scroll = payload_scroll(condition, found)
+    searcher = searcher_with(client, dense_weight=weights[0], sparse_weight=weights[1])
     results = await searcher.search(
         "chunks",
         [1.0],
@@ -150,7 +168,7 @@ async def test_grouped_one_sided_filter_and_limit(using, weights):
     assert call.kwargs["group_size"] == 1
     assert call.kwargs["limit"] == 4
     assert call.kwargs["query_filter"].must == [condition]
-    assert call.kwargs["with_payload"] is True
+    assert call.kwargs["with_payload"] is False
     if using == "dense":
         assert call.kwargs["query"] == [1.0]
     else:

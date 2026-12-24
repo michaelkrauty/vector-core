@@ -5,26 +5,27 @@ Shared vector search infrastructure for MCP servers. Provides dense and sparse e
 ## Features
 
 - **Dense embeddings** via any OpenAI-compatible API (llama.cpp, vLLM, Ollama, OpenAI, etc.)
-- **Sparse embeddings** via TF-IDF with a shared global vocabulary
+- **Sparse embeddings** for keyword search, with BM25 weights and a shared global vocabulary
 - **Hybrid search** combining dense + sparse results with RRF (Reciprocal Rank Fusion)
 - **Qdrant vector storage** with health checks and automatic reconnection
-- **Persistent SQLite-backed embedding cache** to avoid redundant API calls
+- **Persistent SQLite-backed embedding cache** for documents and queries, to avoid redundant API calls
 - **Embedding model swaps** with shared profiles, resumable migration and rollback
 - **Cross-process embedding request limits** to protect a shared backend
 - **Recoverable sparse indices** through the append-only global vocabulary
 - **File discovery and change detection** with nested `.gitignore` / `.git/info/exclude`-aware path filtering (plus configurable extra ignore files)
 - **Glossary subsystem** -- shared term definitions stored in SQLite and indexed in Qdrant
 - **Facts subsystem** -- knowledge graph storage with subject-predicate-object triples and source integrity tracking
-- **Circuit breaker** on the embedding client to fail fast when the upstream API is down
+- **Circuit breaker and separate retry budgets**, so indexing outlasts a restart of the embedding API while searches fail fast
 - **Query preprocessing** with synonym expansion (generic and code-specific)
 - **Structured error handling** with error codes, collectors, and consistent response formatting
 - **Pydantic-based configuration** via environment variables with validation
+- **Helpers for command line tools and MCP servers** that report errors and results in one consistent form
 
 ## Prerequisites
 
 - **Python 3.11+**
 - **Linux or macOS** (uses POSIX `fcntl` for file locking; not compatible with Windows)
-- **Qdrant** running on `localhost:6333` (or configured via `VECTOR_QDRANT_URL`)
+- **Qdrant 1.16+** running on `localhost:6333` (or configured via `VECTOR_QDRANT_URL`)
 - **An OpenAI-compatible embedding API** (e.g., llama.cpp `/v1/embeddings`, vLLM, Ollama, OpenAI)
 
 ## Installation
@@ -67,7 +68,7 @@ vector-core = { path = "../vector-core", editable = true }
 
 ## Configuration
 
-All settings are configured via environment variables prefixed with `VECTOR_`. Managed by [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/).
+All settings are configured via environment variables prefixed with `VECTOR_`. Managed by [pydantic-settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/). The shared `settings` object reads them when it is first used, not on import.
 
 ### Qdrant
 
@@ -87,6 +88,8 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_BATCH_SIZE` | `8` | Number of texts per embedding API request |
 | `VECTOR_EMBEDDING_CONCURRENCY` | `2` | Max concurrent embedding API requests |
 | `VECTOR_EMBEDDING_TIMEOUT` | `120` | Timeout in seconds for embedding API requests |
+| `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` | `600` | How long a document request keeps retrying while the backend is unavailable; `0` disables retries |
+| `VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS` | `5` | The same for a query request |
 | `VECTOR_EMBEDDING_MAX_TEXT_CHARS` | `None` | Optional complete formatted input character limit; oversized inputs are rejected |
 | `VECTOR_EMBEDDING_PROFILE` | `auto` | `raw`, `qwen3`, or `nemotron3`; `auto` recognizes supported model names and otherwise uses `raw` |
 | `VECTOR_EMBEDDING_QUERY_INSTRUCTION` | Retrieval instruction | Instruction used by the Qwen3 query formatter |
@@ -99,7 +102,7 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_TOKENIZER_ADD_SPECIAL_TOKENS` | `True` | Apply the tokenizer's special-token postprocessor; match the backend's tokenization policy |
 | `VECTOR_EMBEDDING_RESERVED_TOKENS` | `0` | Additional backend token overhead not produced by the configured tokenizer |
 | `VECTOR_EMBEDDING_MAX_REQUEST_BYTES` | `None` | Optional serialized embedding HTTP body budget; batches are divided without shortening inputs |
-| `VECTOR_EMBEDDING_CACHE_NAMESPACE` | `None` | Stable model/deployment identity. Setting a non-empty value opts `embed_all()` into persistent reuse; leave unset to disable it |
+| `VECTOR_EMBEDDING_CACHE_NAMESPACE` | `None` | Stable model/deployment identity. Setting a non-empty value opts document and query embeddings into persistent reuse; leave unset to disable it |
 | `VECTOR_EMBEDDING_GLOBAL_CONCURRENCY` | `0` | Max embedding HTTP attempts across all local processes sharing an endpoint/model; waiting query requests are served before document requests. `0` disables cross-process limiting |
 | `VECTOR_EMBEDDING_CONFIG` | `$XDG_CONFIG_HOME/vector-core/embedding.toml` | Profile file path; empty or `none` disables it |
 | `VECTOR_EMBEDDING_PROFILE_NAME` | `None` | Select a named profile, overriding the file's own selection |
@@ -190,9 +193,11 @@ Stored images live under `media/` in the shared data directory, not the cache, b
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VECTOR_DENSE_WEIGHT` | `1.0` | Weight for dense (embedding) results in RRF |
-| `VECTOR_SPARSE_WEIGHT` | `0.8` | Weight for sparse (TF-IDF) results in RRF |
+| `VECTOR_SPARSE_WEIGHT` | `0.8` | Weight for sparse (keyword) results in RRF |
 | `VECTOR_RRF_K` | `60` | RRF smoothing constant |
-| `VECTOR_RRF_PREFETCH_LIMIT` | `50` | Number of results to prefetch from each source before fusion |
+| `VECTOR_RRF_PREFETCH_LIMIT` | `50` | Number of results to prefetch from each source before fusion, or the number asked for if that is higher |
+| `VECTOR_BM25_K1` | `1.2` | How slowly repeated terms saturate in sparse document vectors |
+| `VECTOR_BM25_B` | `0.75` | How strongly sparse document vectors discount long documents, from `0` (not at all) to `1` |
 
 ### Timeouts
 
@@ -207,7 +212,7 @@ Stored images live under `media/` in the shared data directory, not the cache, b
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VECTOR_SCROLL_MAX_RESULTS` | `100000` | Max points returned by scroll operations |
-| `VECTOR_GLOBAL_VOCAB_CACHE_TTL` | `5.0` | TTL in seconds for the global TF-IDF vocabulary cache |
+| `VECTOR_GLOBAL_VOCAB_CACHE_TTL` | `5.0` | TTL in seconds for the global vocabulary cache |
 | `VECTOR_CONTENT_HASH_DISPLAY_LENGTH` | `16` | Truncated hash length for display/logging |
 | `VECTOR_CIRCUIT_BREAKER_THRESHOLD` | `5` | Consecutive embedding failures before circuit opens |
 | `VECTOR_CIRCUIT_BREAKER_RESET_SECONDS` | `60.0` | Seconds to wait before retrying after circuit opens |
@@ -236,11 +241,17 @@ vector = await client.embed_single("hello world")
 query_vector = await client.embed_single("find a greeting", role="query")
 ```
 
-All asynchronous and synchronous embedding methods accept `role="document"` or `role="query"`. Document is the backward-compatible default. Query and document inputs remain separate in both persistent and in-memory caches. The Nemotron3 profile formats queries with `query: ` and documents with `passage: `; Qwen3 adds its retrieval instruction to queries and leaves documents unprefixed. Formatting is applied once inside the client, so callers should pass raw text. Set an explicit profile when a generic model alias hides its family.
+All asynchronous and synchronous methods that embed text accept `role="document"` or `role="query"`, and the multimodal ones `is_query=True`. Document is the backward-compatible default. Query and document inputs remain separate in both persistent and in-memory caches. The Nemotron3 profile formats queries with `query: ` and documents with `passage: `; Qwen3 adds its retrieval instruction to queries and leaves documents unprefixed. Formatting is applied once inside the client, so callers should pass raw text. Set an explicit profile when a generic model alias hides its family.
 
-Embedding methods preserve every input character and return exactly one vector per input, or raise an error. They never truncate or implicitly average multiple spans. Formatting profiles do not infer a model's deployed capacity. Configure any character, byte, or token limits explicitly; all include the role prefix. An oversized input raises `EmbeddingInputTooLongError`, a `ValueError`, before it is sent. Backend HTTP 400/422 responses raise `EmbeddingInputRejectedError`, also a `ValueError`, so applications do not mistake rejected input for an outage and silently fall back to sparse search. Empty strings are invalid; nonempty whitespace is retained so source spans remain lossless. Consumers should separately validate blank user queries.
+Embedding methods preserve every input character and return exactly one vector per input, or raise an error. They never truncate or implicitly average multiple spans. Formatting profiles do not infer a model's deployed capacity. Configure any character, byte, or token limits explicitly; all include the role prefix. An oversized input raises `EmbeddingInputTooLongError`, a `ValueError`, before it is sent. Backend HTTP 400/422 responses raise `EmbeddingInputRejectedError`, also a `ValueError`, so applications do not mistake rejected input for an outage and silently fall back to sparse search. A backend that is unreachable, times out or answers 429, 502, 503 or 504 is retried until the retry budget of the request's role is spent, then `EmbeddingUnavailableError` is raised. Any other 5xx response is not retried. It raises that error at once for a query, but for a document only if it opens the circuit breaker, since a single one may be about that document. `EmbeddingUnavailableError` is a `CircuitBreakerOpenError`, which a query raises without a request while the backend is known to be down, so one handler covers every outage and can fall back to sparse search. An attempt under way is not cut short, since a backend that loads its model on demand may need longer for the first answer; it may take up to `VECTOR_EMBEDDING_TIMEOUT`. Empty strings are invalid; nonempty whitespace is retained so source spans remain lossless. Consumers should separately validate blank user queries.
 
-Install `vector-core[tokenizer]` to load a local tokenizer JSON without model downloads. Token limits require that tokenizer, and its special-token policy must match the backend. The tokenizer's own truncation and padding are disabled. `VECTOR_EMBEDDING_RESERVED_TOKENS` accounts for additional backend overhead; no model-family overhead is guessed. Without configured limits, complete inputs are forwarded and backend errors propagate. A client cannot independently verify an unconfigured backend's truncation behavior. Tokenizer content hash, special-token policy, formatting, preprocessing version, and input limits participate in identity; changes invalidate reuse and trigger consumer migration.
+Document requests wait for the backend for up to ten minutes by default. Pass a shorter `retry_timeout` to a write that someone waits for, or that holds a lock. Every embedding method accepts it, as do `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`:
+
+```python
+vector = await client.embed_single("a new note", retry_timeout=10)  # Seconds, for this call only
+```
+
+Install `vector-core[tokenizer]` to load a local tokenizer JSON without model downloads. Token limits require that tokenizer, and its special-token policy must match the backend. The tokenizer's own truncation and padding are disabled. With a cache namespace, what a common kind of tokenizer adds to every text is remembered next to the cache, so that a process embedding only short texts need not parse the file. `VECTOR_EMBEDDING_RESERVED_TOKENS` accounts for additional backend overhead; no model-family overhead is guessed. Without configured limits, complete inputs are forwarded and backend errors propagate. A client cannot independently verify an unconfigured backend's truncation behavior. Tokenizer content hash, special-token policy, formatting, preprocessing version, and input limits participate in identity; changes invalidate reuse and trigger consumer migration.
 
 Set `input_encoding="token_ids"` on either client, or `VECTOR_EMBEDDING_INPUT_ENCODING=token_ids`, to send a list of token-ID lists instead of strings. This requires a configured local tokenizer and a backend that accepts ID inputs with exactly the same vocabulary-to-ID mapping. Nonzero BPE dropout is rejected to keep tokenization deterministic, and inputs encoding to an empty ID sequence fail before HTTP. The complete role-formatted string is encoded with `tokenizer_add_special_tokens`; transport never adds or removes EOS or other tokens and never falls back to text. The validated IDs are reused for request budgeting, transmission, and retries. Local tokenizer normalization and literal special-token parsing may differ from the server's text tokenizer, so this mode can produce different vectors from text mode even for the same source. Source strings and split offsets remain unmodified. Token-ID mode, tokenizer implementation, package version, and JSON hash bind caches and index generations; text-mode identities remain compatible. Change the deployment namespace if server-side processing changes.
 
@@ -256,8 +267,9 @@ Each span needs its own searchable representation. Tokenization uses bounded win
 
 In token-ID mode, tokenless source runs are retained in adjacent spans when input limits permit. Source that cannot be partitioned into nonempty ID sequences is rejected explicitly; the splitter never drops whitespace or returns a span that fails solely because its ID sequence is empty.
 
-Persistent reuse applies to `embed_all()` indexing workloads and is deliberately
-opt-in. Configure an immutable model-artifact/deployment fingerprint as the
+Persistent reuse applies to `embed_all()`, `embed_single_cached()` and the cached
+multimodal methods, and is deliberately opt-in. Configure an immutable
+model-artifact/deployment fingerprint as the
 namespace, change it whenever weights or serving behavior change, and configure
 the output dimension so reads can begin on the first call. Reusing a namespace
 across different weights is unsupported because the OpenAI embeddings API does
@@ -269,12 +281,14 @@ export VECTOR_EMBEDDING_DIM=1024
 export VECTOR_EMBEDDING_GLOBAL_CONCURRENCY=4
 ```
 
-Keys include the namespace, API endpoint, model name, output dimension, cache schema,
-preprocessing version, and hash of the complete formatted input. Values are stored
-as binary float32 vectors. If the configured dimension is `0`, the first request
-infers it and populates the cache; later calls can read it. Cache I/O errors fail
-open and do not prevent embedding requests. The global limit covers only active
-HTTP attempts, not cache hits or retry backoff.
+Keys are hashes of the namespace, model name, output dimension, cache schema,
+preprocessing version, role, request instruction and complete formatted input, so
+the cache holds the text of neither documents nor queries. Values are stored as
+binary float32 vectors, those of each request as soon as it completes, so a run
+that fails halfway does not embed them again. If the configured dimension is `0`,
+the first request infers it and populates the cache; later calls can read it.
+Cache I/O errors fail open and do not prevent embedding requests. The global limit
+covers only active HTTP attempts, not cache hits or retry backoff.
 
 ### Hybrid search
 
@@ -288,9 +302,28 @@ results = await searcher.search(
 )
 ```
 
+Both searches rank their candidates, and a result scores `dense_weight / (rrf_k + rank) + sparse_weight / (rrf_k + rank)`, with ranks counted from 1. Equal scores are ordered by ID.
+
+### Keyword search
+
+`GlobalVocabulary` turns text into sparse vectors whose scores are comparable across every index that shares its database:
+
+```python
+vocabulary = GlobalVocabulary.get_instance()
+vocabulary.register_codebase("my_index", [set(vocabulary.tokenize(text)) for text in documents])
+sparse_vectors = [vocabulary.vectorize_document(text) for text in documents]
+sparse_query = vocabulary.vectorize_query("MAX_RETRIES")
+```
+
+Documents store BM25 weights, `tf * (k1 + 1) / (tf + k1 * (1 - b + b * length / average))`, where the length is the number of distinct tokens. The average is the one at the time of indexing. The query supplies the IDF, which therefore follows the corpus as it grows, without indexing anything again. Set `bm25_b` lower, or to `0`, where length says little about relevance, as in source code.
+
+An identifier yields its lowercase parts and, if it has several, the whole name: `getUserData_v2` is found as `user`, `getuserdata`, `v2` and `getuserdata_v2`. A query word that no document contains may match a similar one, with adjacent letters swapped or up to two letters changed. Words under five letters and names with digits or underscores must match exactly.
+
+Vectors keep the tokens and weights they were indexed with. After upgrading from 1.x, index documents again (`index_all(force=True)` for the glossary and facts) to profit from both.
+
 ### Automatic embedding-model migration
 
-Consumers can bind a logical index to the current embedding configuration through `ensure_embedding_collection()`. Its identity includes model, deployment namespace, endpoint, resolved dimension, and preprocessing. Endpoint authentication credentials are excluded from stored metadata; an opaque digest distinguishes authenticated deployments. A first uncached embedding request validates the configured dimension or resolves an automatic dimension. An incompatible or unidentified legacy collection is rebuilt into a new physical collection; the old collection remains intact.
+Consumers can bind a logical index to the current embedding configuration through `ensure_embedding_collection()`. Its identity includes model, deployment namespace, endpoint, resolved dimension, and preprocessing. Endpoint authentication credentials are excluded from stored metadata; an opaque digest distinguishes authenticated deployments. Binding to an index that already has the configured dimension takes no embedding request. Otherwise a first uncached request resolves an automatic dimension, or validates the configured one before a new index is built. An incompatible or unidentified legacy collection is rebuilt into a new physical collection; the old collection remains intact.
 
 ```python
 from vector_core.storage.embedding_migration import (
@@ -344,7 +377,11 @@ vector-core-embed prune                                   # dry run; --apply del
 vector-core-embed cache purge --namespace small-v1        # dry run; --apply deletes
 ```
 
-Rollback embeds only points added or changed since the migration and needs no profile if there are none. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration. Every command accepts `--json`.
+Rollback embeds only points added or changed since the migration and needs no profile if there are none. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration.
+
+`plan` and `migrate` warn when sources with damaged fragments, or without recoverable text or a sparse vector, would keep the result from being published. `migrate` embeds as many sources at once as fill every request slot of the backend (batch size times concurrency); `--batch-points` sets another number.
+
+Every command accepts `--json` and `-q`/`--quiet`, before or after its name. Results go to stdout, notes and warnings to stderr. With `--json`, errors go to stdout too, as `{"error": {"code": ..., "message": ...}}`. The exit status is 0 on success, 1 when something failed, 2 for arguments or configuration that cannot work, and 130 after an interrupt. The code `config_error` means that the environment, the config file or a profile is wrong.
 
 ### Multimodal embeddings
 
@@ -394,6 +431,16 @@ The method raises `KeyError` if any requested index is absent. The low-level
 `file_lock()` and `async_file_lock()` helpers also accept `shared=True` for
 cross-process reader locks; exclusive locking remains the default.
 
+An indexer that replaces or deletes a document has to remove the tokens the
+document was registered with. These may differ from the tokens its text has
+today, since an earlier release split names differently, so
+`registered_tokens()` takes them from the stored vector if there is one:
+
+```python
+async for record in storage.scroll_records(collection, conditions, with_vectors=["sparse"]):
+    old_tokens = vocabulary.registered_tokens(record.payload["content"], sparse_indices(record))
+```
+
 Large recovery jobs can call `register_codebase_frequencies()` with an
 already-aggregated token-to-document-frequency mapping instead of retaining one
 token set per document. `rebuild_aggregate_doc_frequencies()` restores global
@@ -417,6 +464,44 @@ store = FactStore(db_path)
 store.create(subject="vector-core", predicate="provides", object_value="hybrid search")
 ```
 
+### Command line tools and MCP servers
+
+`vector_core.cli_utils` holds the conventions of `vector-core-embed` for other tools:
+
+```python
+from vector_core.cli_utils import emit_error, emit_json, make_list_envelope, run_cli
+
+def main() -> int:
+    args = parse_args()
+    try:
+        results = search(args.query, limit=args.limit + 1)
+    except SearchError as error:
+        emit_error("search_failed", str(error), json_mode=args.json)
+        return 1
+    emit_json(make_list_envelope(results[: args.limit], truncated=len(results) > args.limit))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(run_cli(main))  # a closed pipe ends quietly with 0, an interrupt with 130
+```
+
+`sanitize_terminal_text` removes escape sequences and control characters from text that is not trusted, `warn_truncated` tells a reader that more was found than is shown, `suggest_command` finds the command a typo most likely meant, and `extract_error_info` reads the code, message and details of an error result in any of the forms used so far.
+
+`vector_core.mcp` does the same for MCP servers:
+
+```python
+from vector_core.mcp import mcp_error_result, strip_tool_schema_titles, wrap_mcp_error_envelope
+
+@mcp.tool()
+@wrap_mcp_error_envelope  # an error dict the tool returns reaches the client as an error
+async def read_note(title: str) -> dict:
+    ...
+
+strip_tool_schema_titles(mcp)  # after every tool is registered; saves context in each client
+```
+
+`mcp_error_result(code, message)` builds such a result directly.
+
 ### Settings mixin for downstream servers
 
 Use `VectorCoreSettingsMixin` to inherit all vector-core settings in your server's settings class without duplicating fields:
@@ -439,7 +524,7 @@ class MyServerSettings(VectorCoreSettingsMixin, BaseSettings):
 
 ### Glossary
 
-A shared glossary system backed by SQLite with Qdrant indexing for semantic lookup. Multiple MCP servers can read/write the same glossary database. Includes `GlossaryStore` for CRUD, `GlossaryIndexer` for vector indexing, and `GlossaryToolHelper` for MCP tool implementations.
+A shared glossary system backed by SQLite with Qdrant indexing for semantic lookup. Multiple MCP servers can read/write the same glossary database. Includes `GlossaryStore` for CRUD and `GlossaryIndexer` for vector indexing.
 
 ### Facts
 
@@ -451,7 +536,7 @@ See [PATTERNS.md](PATTERNS.md) for detailed documentation of architectural patte
 
 - Singleton patterns (async and sync) for shared resources
 - Error handling with `error_response()` and `ErrorCollector`
-- Circuit breaker on the embedding client
+- Circuit breaker and retry budgets of the embedding client
 - SQLite thread safety via `ThreadSafeSQLiteStore`
 - Cross-process locking strategies (WAL, fcntl)
 - TTL caching and global vocabulary management

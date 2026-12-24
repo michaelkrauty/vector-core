@@ -6,7 +6,8 @@ import math
 import sqlite3
 import struct
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +15,7 @@ from typing import Any, cast
 from vector_core.settings import settings
 from vector_core.utils.hashing import hash_content
 from vector_core.utils.locking import file_lock
-from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore
+from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore, keeps_open
 
 EMBEDDING_CACHE_SCHEMA_VERSION = "binary-f32-v1"
 EMBEDDING_PREPROCESSING_VERSION = "complete-input-fragments-v5"
@@ -131,13 +132,26 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         }
         return cls.hash_content(json.dumps(key_data, sort_keys=True, separators=(",", ":")))
 
+    @contextmanager
+    def _without_waiting(self, conn: sqlite3.Connection) -> Iterator[None]:
+        """Fail a write at once, instead of waiting, while another connection writes."""
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            yield
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={self._config.busy_timeout_ms}")
+
+    @keeps_open
     def get_many(
         self,
         cache_keys: Sequence[str],
         *,
         expected_dim: int,
     ) -> dict[str, list[float]]:
-        """Read and validate many binary float32 vectors in one transaction."""
+        """Read and validate many binary float32 vectors in one transaction.
+
+        A read never waits for a writer, such as an indexing run in another process.
+        """
         unique_keys = list(dict.fromkeys(cache_keys))
         if not unique_keys:
             return {}
@@ -178,10 +192,10 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
                 continue
             results[cache_key] = vector
 
-        # Access timestamps and corrupt-entry cleanup are maintenance only. Do
-        # not turn a valid read into a miss if another process wins this write.
+        # Access timestamps and corrupt-entry cleanup are maintenance only. Skip
+        # them while another process writes, rather than delay or lose the read.
         try:
-            with conn:
+            with self._without_waiting(conn), conn:
                 if invalid:
                     conn.executemany("DELETE FROM embedding_cache_v2 WHERE cache_key = ?", invalid)
                 if results:
@@ -197,14 +211,19 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             self._stats["misses"] += len(unique_keys) - len(results)
         return results
 
+    @keeps_open
     def set_many(
         self,
         embeddings: Mapping[str, Sequence[float]],
         *,
         expected_dim: int,
         namespace: str | None = None,
+        wait: bool = True,
     ) -> None:
-        """Validate and write many vectors as little-endian float32 atomically."""
+        """Validate and write many vectors as little-endian float32 atomically.
+
+        With ``wait=False`` they are not stored if another connection is writing.
+        """
         if not embeddings:
             return
         if expected_dim <= 0:
@@ -226,21 +245,26 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             rows.append((cache_key, blob, expected_dim, now, now, namespace or ""))
 
         conn = self._get_conn()
-        with conn:
-            conn.executemany(
-                """
-                INSERT INTO embedding_cache_v2
-                    (cache_key, embedding, dim, created_at, accessed_at, namespace)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cache_key) DO UPDATE SET
-                    embedding = excluded.embedding,
-                    dim = excluded.dim,
-                    accessed_at = excluded.accessed_at,
-                    namespace = excluded.namespace
-                """,
-                rows,
-            )
-            self._maybe_evict_combined(conn)
+        try:
+            with nullcontext() if wait else self._without_waiting(conn), conn:
+                conn.executemany(
+                    """
+                    INSERT INTO embedding_cache_v2
+                        (cache_key, embedding, dim, created_at, accessed_at, namespace)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        embedding = excluded.embedding,
+                        dim = excluded.dim,
+                        accessed_at = excluded.accessed_at,
+                        namespace = excluded.namespace
+                    """,
+                    rows,
+                )
+                self._maybe_evict_combined(conn)
+        except sqlite3.OperationalError as error:
+            if wait or error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
+                raise
+            logger.debug("Embedding cache is busy; %d entries not stored", len(rows))
 
     def _maybe_evict_combined(self, conn: sqlite3.Connection) -> None:
         """Enforce one entry limit across legacy and deployment-safe caches."""
@@ -305,11 +329,11 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
             self._stats["hits"] += 1
 
         # Update accessed_at for LRU
-        conn.execute(
-            "UPDATE embeddings SET accessed_at = ? WHERE content_hash = ?",
-            (datetime.now(UTC).isoformat(), content_hash),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                "UPDATE embeddings SET accessed_at = ? WHERE content_hash = ?",
+                (datetime.now(UTC).isoformat(), content_hash),
+            )
 
         # Deserialize JSON (pickle support removed for security)
         blob = row[0]
@@ -322,8 +346,8 @@ class EmbeddingCache(ThreadSafeSQLiteStore):
         except (UnicodeDecodeError, json.JSONDecodeError):
             # Corrupted or legacy pickle entry - treat as cache miss
             # Delete the corrupted entry to allow re-caching
-            conn.execute("DELETE FROM embeddings WHERE content_hash = ?", (content_hash,))
-            conn.commit()
+            with conn:
+                conn.execute("DELETE FROM embeddings WHERE content_hash = ?", (content_hash,))
             with self._stats_lock:
                 self._stats["hits"] -= 1  # Undo the hit count
                 self._stats["misses"] += 1

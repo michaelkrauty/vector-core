@@ -4,6 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from qdrant_client.models import FieldCondition, MatchValue
 
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage.hybrid import HybridSearcher, SearchResult
@@ -204,8 +205,10 @@ class TestHybridSearch:
         assert len(results) == 1
         assert isinstance(results[0], SearchResult)
         assert results[0].id == "result1"
-        assert results[0].score == 0.9
+        assert results[0].score == pytest.approx(0.5 * 0.9)  # Weighted, as in unequal fusion
         assert results[0].payload == {"title": "Test Result"}
+        query = mock_client.query_points.await_args.kwargs["query"]
+        assert query.rrf.k == 61  # Qdrant counts ranks from 0.
 
     async def test_search_with_filter(self, mock_searcher):
         """Search applies filter conditions."""
@@ -216,7 +219,6 @@ class TestHybridSearch:
         mock_response.points = []
         mock_client.query_points.return_value = mock_response
 
-        from qdrant_client.models import FieldCondition, MatchValue
         filter_cond = FieldCondition(key="type", match=MatchValue(value="note"))
 
         sparse_vec = SparseVector(indices=[0], values=[0.5])
@@ -267,6 +269,7 @@ class TestHybridSearch:
 
         # query_points will be called twice (dense, sparse)
         mock_client.query_points.side_effect = [mock_dense_response, mock_sparse_response]
+        mock_client.retrieve.return_value = [mock_sparse_point, mock_dense_point]
 
         sparse_vec = SparseVector(indices=[0, 1], values=[0.5, 0.3])
 
@@ -281,6 +284,11 @@ class TestHybridSearch:
         assert len(results) == 2
         # query_points called twice for separate dense/sparse searches
         assert mock_client.query_points.call_count == 2
+        assert all(
+            call.kwargs["with_payload"] is False
+            for call in mock_client.query_points.await_args_list
+        )
+        assert [result.payload for result in results] == [{"source": "dense"}, {"source": "sparse"}]
 
 
 class TestHybridSearchTimeoutMessages:

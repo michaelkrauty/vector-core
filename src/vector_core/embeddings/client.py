@@ -9,18 +9,22 @@ import math
 import re
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections import Counter, OrderedDict
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cached_property
+from importlib.util import find_spec
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, NoReturn, TypeVar
+from urllib.parse import unquote, urlsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
-from vector_core.config import normalize_modalities
+from vector_core.config import finite_number, normalize_modalities
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.limiter import GlobalRequestLimiter
@@ -31,12 +35,38 @@ from vector_core.embeddings.media import (
     TextPart,
     accepts_multimodal,
 )
+from vector_core.errors import (
+    CircuitBreakerOpenError,
+    EmbeddingServiceError,
+    EmbeddingUnavailableError,
+    public_url,
+    redact_url,
+)
 from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
-from vector_core.utils.retry import retry_operation
+
+__all__ = [
+    "CircuitBreakerOpenError",
+    "EmbeddingClient",
+    "EmbeddingInputRejectedError",
+    "EmbeddingInputTooLongError",
+    "EmbeddingModalityError",
+    "EmbeddingRequestTooLargeError",
+    "EmbeddingRole",
+    "EmbeddingServiceError",
+    "EmbeddingSpan",
+    "EmbeddingUnavailableError",
+    "SyncEmbeddingClient",
+]
 
 logger = logging.getLogger(__name__)
 EmbeddingRole = Literal["query", "document"]
 T = TypeVar("T")
+
+# Seconds between the attempts of a request, doubling up to the maximum.
+_INITIAL_RETRY_DELAY = 1.0
+_MAX_RETRY_DELAY = 30.0
+# Even a busy backend accepts connections at once; an unreachable host does not.
+_CONNECT_TIMEOUT = 5.0
 
 # Priority of the embedding requests made in this context: True serves them
 # before document requests at the cross-process limiter. embed_batch() and
@@ -63,26 +93,58 @@ _identity_probe: ContextVar[bool] = ContextVar(
 _instruction_override: ContextVar[str | None] = ContextVar(
     "vector_core_embedding_instruction_override", default=None
 )
+# A per-call retry budget replacing the role's. Set with the priority above.
+_retry_timeout_override: ContextVar[float | None] = ContextVar(
+    "vector_core_embedding_retry_timeout_override", default=None
+)
 # Chat-template control tokens that user text must not inject into multimodal requests.
 _CONTROL_TOKENS = re.compile(
     r"<\|(?:im_start|im_end|endoftext|vision_start|vision_end|image_pad|video_pad)\|>"
 )
 # Prefix of persistent cache payloads for multimodal inputs; text payloads are unchanged.
 _PARTS_CACHE_PREFIX = "\0vc-parts-v1\0"
+# How many bytes a step of a tokenizer makes of one at most, counting the marks
+# that some put before each word. Steps that are not listed may have no limit.
+_BYTE_GROWTH = {
+    **dict.fromkeys(("Sequence", "Strip", "StripAccents"), 1.0),
+    **{"Lowercase": 1.5, "NFC": 3, "NFD": 3, "BertNormalizer": 3, "NFKC": 11, "NFKD": 11},
+    **dict.fromkeys(("Split", "Whitespace", "WhitespaceSplit", "Punctuation", "Digits"), 1.0),
+    **{"BertPreTokenizer": 1.0, "ByteLevel": 4, "Metaspace": 5},
+}
+# What all steps together may reach for a short text not to be tokenized
+_MAX_BYTE_GROWTH = 16
+# The post-processors that add tokens
+_TEMPLATES = frozenset({"TemplateProcessing", "BertProcessing", "RobertaProcessing"})
+
+
+def _check_retry_timeout(value: float | None) -> None:
+    if value is not None:
+        finite_number("retry_timeout", value)
 
 
 @contextmanager
-def _request_priority(role: EmbeddingRole) -> Iterator[None]:
-    """Run one embedding call in its own role, at that role's or the identity probe's priority."""
+def _embedding_call(role: EmbeddingRole, retry_timeout: float | None) -> Iterator[None]:
+    """Run one embedding call in its own role and retry budget.
+
+    Its priority is that of the role, or of the identity probe.
+    """
+    _check_retry_timeout(retry_timeout)
     priority = _query_priority.set(role == "query" or _identity_probe.get())
     probe = _identity_probe.set(False)
     request_role = _request_role.set(role)
+    override = _retry_timeout_override.set(retry_timeout)
     try:
         yield
     finally:
+        _retry_timeout_override.reset(override)
         _request_role.reset(request_role)
         _identity_probe.reset(probe)
         _query_priority.reset(priority)
+
+
+def given(**options: Any) -> dict[str, Any]:
+    """The options that are set, as an override of a method may not know the others."""
+    return {name: value for name, value in options.items() if value is not None}
 
 
 def _without_priority(
@@ -139,14 +201,27 @@ class EmbeddingInputRejectedError(ValueError):
         super().__init__(f"Embedding backend rejected input ({status_code}): {reason}")
 
 
-class EmbeddingServiceError(Exception):
-    """Raised when the embedding service is unavailable or returns an error."""
-
-    pass
-
-
 class EmbeddingModalityError(EmbeddingServiceError):
     """The configured model or input encoding cannot embed an input's modality."""
+
+
+async def _gather_or_cancel(coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
+    """gather(), but a failure or cancellation also stops the requests still under way.
+
+    If the service proves to be unavailable, that is the failure to raise,
+    whichever request failed first.
+    """
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException as error:
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        outages = [result for result in results if isinstance(result, CircuitBreakerOpenError)]
+        if not outages or not isinstance(error, (EmbeddingServiceError, ValueError)):
+            raise
+    raise outages[0]
 
 
 def _sanitize_text(text: str) -> str:
@@ -154,6 +229,15 @@ def _sanitize_text(text: str) -> str:
     while (cleaned := _CONTROL_TOKENS.sub("", text)) != text:
         text = cleaned
     return text
+
+
+def _url_secrets(url: str) -> list[str]:
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # The first request reports it.
+        return []
+    password = parts.password or ""
+    return [password, unquote(password), parts.query]
 
 
 def _retry_after_seconds(response: httpx.Response) -> float:
@@ -165,20 +249,47 @@ def _retry_after_seconds(response: httpx.Response) -> float:
     return min(max(seconds, 0.0), 60.0) if math.isfinite(seconds) else 0.0
 
 
+def _step_types(step: Any) -> list[str]:
+    """The types of a tokenizer's component and of those within it."""
+    return [] if step is None else re.findall(r'"type":"(\w+)"', step.__getstate__().decode())
+
+
+def _special_token_count(tokenizer: Any) -> int | None:
+    """How many tokens a tokenizer adds to every text, or None if the others may be too many.
+
+    There may be _MAX_BYTE_GROWTH of them for each byte of the text. Some
+    tokenizers replace a character by any amount of text, or repeat the input.
+    """
+    steps = _step_types(tokenizer.normalizer) + _step_types(tokenizer.pre_tokenizer)
+    growth = math.prod(_BYTE_GROWTH.get(step, math.inf) for step in steps)
+    # Of the post-processors, these two add no tokens.
+    adding = [
+        step
+        for step in _step_types(tokenizer.post_processor)
+        if step not in {"Sequence", "ByteLevel"}
+    ]
+    model = tokenizer.model
+    # Such a model makes a token of each byte of a character it does not know, affixes included.
+    affixes = getattr(model, "byte_fallback", False) and (
+        getattr(model, "continuing_subword_prefix", None)
+        or getattr(model, "end_of_word_suffix", None)
+    )
+    if growth > _MAX_BYTE_GROWTH or affixes:
+        return None
+    # What one template makes of the output of another is hard to tell.
+    if len(adding) > 1 or not _TEMPLATES.issuperset(adding):
+        return None
+    try:
+        plain = tokenizer.encode("a", add_special_tokens=False)
+    except Exception:  # The vocabulary may have neither this letter nor a token for unknown text.
+        return None
+    if not plain.ids or len(tokenizer.post_process(plain, None, False).ids) != len(plain.ids):
+        return None
+    return len(tokenizer.encode("").ids)
+
+
 class _TransientGatewayError(httpx.HTTPStatusError):
     """A retryable gateway response retaining its HTTP request and response."""
-
-
-class CircuitBreakerOpenError(EmbeddingServiceError):
-    """Raised when circuit breaker is open and requests are blocked."""
-
-    def __init__(self, service_url: str, retry_after: float):
-        self.service_url = service_url
-        self.retry_after = retry_after
-        super().__init__(
-            f"Circuit breaker open: embedding service at {service_url} is unavailable. "
-            f"Will retry in {retry_after:.1f}s"
-        )
 
 
 class EmbeddingClient:
@@ -229,6 +340,8 @@ class EmbeddingClient:
         media_preprocessing: dict[str, Any] | None = None,
         visual_query_instruction: str | None = None,
         media_store: MediaStore | None = None,
+        document_retry_timeout: float | None = None,
+        query_retry_timeout: float | None = None,
         config: VectorCoreSettings | VectorCoreSettingsMixin | None = None,
     ):
         """
@@ -260,6 +373,10 @@ class EmbeddingClient:
             visual_query_instruction: Body "instruction" of multimodal queries.
                 Empty falls back to query_request_instruction.
             media_store: Store resolving image parts. Default under shared_data_dir.
+            document_retry_timeout: Seconds a document request keeps retrying while
+                the backend is unavailable. 0 disables retries. Default from settings.
+                Every embedding method takes a ``retry_timeout`` for one call.
+            query_retry_timeout: The same for query requests. Default from settings.
             config: Settings supplying every default. Default is the global settings.
         """
         cfg: Any = settings if config is None else config
@@ -278,6 +395,18 @@ class EmbeddingClient:
         self.batch_size = batch_size or cfg.embedding_batch_size
         self.timeout = float(timeout or cfg.embedding_timeout)
         self.concurrency = concurrency or cfg.embedding_concurrency
+        self.document_retry_timeout = finite_number(
+            "document_retry_timeout",
+            document_retry_timeout
+            if document_retry_timeout is not None
+            else cfg.embedding_document_retry_timeout_seconds,
+        )
+        self.query_retry_timeout = finite_number(
+            "query_retry_timeout",
+            query_retry_timeout
+            if query_retry_timeout is not None
+            else cfg.embedding_query_retry_timeout_seconds,
+        )
         self.dim = dim if dim is not None else cfg.embedding_dim
         self._max_text_chars = (
             max_text_chars if max_text_chars is not None else cfg.embedding_max_text_chars
@@ -350,6 +479,13 @@ class EmbeddingClient:
         )
         self.media_store = media_store or MediaStore(cfg.shared_data_dir / "media")
         self._api_key = (api_key if api_key is not None else cfg.embedding_api_key) or None
+        self._shown_url = public_url(self.base_url)
+        secrets = {secret for secret in (self._api_key, *_url_secrets(self.base_url)) if secret}
+        # The longest come first, and a short one is not looked for within other words.
+        self._secrets = [
+            rf"(?<!\w){re.escape(secret)}(?!\w)"
+            for secret in sorted(secrets, key=len, reverse=True)
+        ]
         self.max_input_tokens = (
             max_input_tokens if max_input_tokens is not None else cfg.embedding_max_input_tokens
         )
@@ -370,29 +506,23 @@ class EmbeddingClient:
         if self.input_encoding not in {"text", "token_ids"}:
             raise ValueError(f"Unknown embedding input encoding: {self.input_encoding}")
         tokenizer_path = tokenizer_path or cfg.embedding_tokenizer_path
-        self._tokenizer = None
+        self._tokenizer_json: bytes | None = None
         self.tokenizer_fingerprint = None
         self.tokenizer_implementation = None
         self.tokenizer_version = None
         if tokenizer_path is not None:
-            try:
-                import tokenizers  # noqa: PLC0415 - optional dependency
-                from tokenizers import Tokenizer  # noqa: PLC0415 - optional dependency
-            except ImportError as error:
-                raise ValueError(
-                    "Local embedding tokenizer requires vector-core[tokenizer]"
-                ) from error
-            tokenizer_json = Path(tokenizer_path).read_bytes()
-            self._tokenizer = Tokenizer.from_str(tokenizer_json.decode("utf-8"))
-            self._tokenizer.no_truncation()
-            self._tokenizer.no_padding()
-            self.tokenizer_fingerprint = hashlib.sha256(tokenizer_json).hexdigest()
+            if find_spec("tokenizers") is None:
+                raise ValueError("Local embedding tokenizer requires vector-core[tokenizer]")
+            self._tokenizer_json = Path(tokenizer_path).read_bytes()
+            self.tokenizer_fingerprint = hashlib.sha256(self._tokenizer_json).hexdigest()
             if self.input_encoding == "token_ids":
+                import tokenizers  # noqa: PLC0415 - optional dependency
+
                 if getattr(self._tokenizer.model, "dropout", None) not in (None, 0.0):
                     raise ValueError("Token-ID embedding input requires a deterministic tokenizer")
                 self.tokenizer_implementation = "tokenizers"
                 self.tokenizer_version = tokenizers.__version__
-        if self.input_encoding == "token_ids" and self._tokenizer is None:
+        if self.input_encoding == "token_ids" and self._tokenizer_json is None:
             raise ValueError("Token-ID embedding input requires a local tokenizer")
         byte_limit = (
             max_input_bytes if max_input_bytes is not None else cfg.embedding_max_input_bytes
@@ -402,7 +532,7 @@ class EmbeddingClient:
             self.max_input_tokens is not None and self.max_input_tokens <= 0
         ):
             raise ValueError("Embedding input limits must be positive (bytes also permits 0)")
-        if self._tokenizer is None and self.max_input_tokens is not None:
+        if self._tokenizer_json is None and self.max_input_tokens is not None:
             raise ValueError("An embedding token limit requires a local tokenizer")
         if self._max_text_chars is not None and self._max_text_chars <= 0:
             raise ValueError("Embedding character limit must be positive")
@@ -413,6 +543,7 @@ class EmbeddingClient:
         if self.max_request_bytes is not None and self.max_request_bytes <= 0:
             raise ValueError("Embedding request byte limit must be positive")
         self._identity: EmbeddingIdentity | None = None
+        self._identity_probed = False
         self._identity_lock = asyncio.Lock()
         self.cache_namespace = (
             cache_namespace if cache_namespace is not None else cfg.embedding_cache_namespace
@@ -438,11 +569,13 @@ class EmbeddingClient:
         self._client: httpx.AsyncClient | None = None
         # Track the event loop where client was created (for safe cleanup)
         self._client_loop: asyncio.AbstractEventLoop | None = None
-        # Query embedding cache (LRU-style, in-memory) with thread-safe access
-        self._query_cache: dict[str, list[float]] = {}
+        # Query embedding cache (LRU, in-memory)
+        self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
         self._cache_max_size = 100
-        self._cache_lock: asyncio.Lock | None = None  # Created lazily per event loop
-        self._cache_lock_init = threading.Lock()  # Thread-safe lock for creating async lock
+        # One lock per query being embedded, so different queries do not wait for each other
+        self._query_locks: WeakValueDictionary[tuple[str, str | None, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         # Semaphore for concurrent batch limiting (created per-call to avoid event loop issues)
         # Note: Not cached because async primitives are bound to the event loop they're created in
 
@@ -452,6 +585,43 @@ class EmbeddingClient:
         self._circuit_threshold = cfg.circuit_breaker_threshold
         self._circuit_reset_time = cfg.circuit_breaker_reset_seconds
         self._circuit_lock = threading.Lock()  # Thread-safe circuit state access
+
+    @cached_property
+    def _tokenizer(self) -> Any:
+        """The local tokenizer, parsed on first use, as a large one takes half a second."""
+        if self._tokenizer_json is None:
+            return None
+        from tokenizers import Tokenizer  # noqa: PLC0415 - optional dependency
+
+        try:
+            tokenizer = Tokenizer.from_str(self._tokenizer_json.decode("utf-8"))
+        except Exception as error:  # The library has no exception type of its own.
+            raise ValueError(f"The embedding tokenizer file is unusable: {error}") from error
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        return tokenizer
+
+    @cached_property
+    def _special_tokens(self) -> int | None:
+        """What _special_token_count() finds, remembered in a file next to the persistent cache.
+
+        A new process then handles short texts without parsing the tokenizer. The
+        file is only ever created, as nothing that has its name may be replaced.
+        """
+        directory = self._cache_path.with_name("tokenizer-overhead")
+        memory = directory / f"{self.tokenizer_fingerprint}.json"
+        if self.cache_namespace:
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                known = json.loads(memory.read_text())["special_tokens"]
+                if type(known) is int and known >= 0:
+                    return known
+        count = _special_token_count(self._tokenizer)
+        if self.cache_namespace and count is not None:
+            with suppress(OSError):
+                directory.mkdir(parents=True, exist_ok=True)
+                with memory.open("x") as file:
+                    file.write(json.dumps({"special_tokens": count}))
+        return count
 
     @classmethod
     def from_settings(
@@ -470,7 +640,7 @@ class EmbeddingClient:
                 else {}
             )
             self._client = httpx.AsyncClient(
-                timeout=self.timeout,
+                timeout=httpx.Timeout(self.timeout, connect=min(self.timeout, _CONNECT_TIMEOUT)),
                 limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
                 **auth,
             )
@@ -547,25 +717,28 @@ class EmbeddingClient:
             if now < self._circuit_open_until:
                 # Circuit is still open
                 retry_after = self._circuit_open_until - now
-                raise CircuitBreakerOpenError(self.base_url, retry_after)
+                raise CircuitBreakerOpenError(self._shown_url, retry_after)
 
             # Circuit timeout expired - enter half-open state
             # Allow request through, will reset or re-open based on result
-            logger.info(f"Circuit breaker half-open: allowing request to {self.base_url}")
+            logger.info(f"Circuit breaker half-open: allowing request to {self._shown_url}")
 
     def _record_success(self) -> None:
         """Record a successful request. Resets failure count and closes circuit."""
         with self._circuit_lock:
             if self._circuit_failure_count > 0 or self._circuit_open_until is not None:
-                logger.info(f"Circuit breaker closed: {self.base_url} is healthy")
+                logger.info(f"Circuit breaker closed: {self._shown_url} is healthy")
             self._circuit_failure_count = 0
             self._circuit_open_until = None
 
-    def _record_failure(self) -> None:
+    def _record_failure(self) -> bool:
         """
         Record a failed request. May open the circuit if threshold is reached.
 
         Called after all retries are exhausted for a single request.
+
+        Returns:
+            Whether the circuit is open now
         """
         with self._circuit_lock:
             self._circuit_failure_count += 1
@@ -573,16 +746,21 @@ class EmbeddingClient:
                 if self._circuit_open_until is None:
                     self._circuit_open_until = time.monotonic() + self._circuit_reset_time
                     logger.warning(
-                        f"Circuit breaker opened: {self.base_url} failed "
+                        f"Circuit breaker opened: {self._shown_url} failed "
                         f"{self._circuit_failure_count} times. "
                         f"Blocking requests for {self._circuit_reset_time}s"
                     )
                 else:
                     # Already open, extend the timeout
                     self._circuit_open_until = time.monotonic() + self._circuit_reset_time
+            return self._circuit_open_until is not None
 
     async def embed_batch(
-        self, texts: list[str], *, role: EmbeddingRole = "document"
+        self,
+        texts: list[str],
+        *,
+        role: EmbeddingRole = "document",
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
         """
         Embed a batch of texts.
@@ -591,18 +769,21 @@ class EmbeddingClient:
             texts: List of texts to embed
             role: ``"query"`` requests are served before document requests at
                 the cross-process global concurrency limit.
+            retry_timeout: Seconds to keep retrying, replacing the role's budget,
+                for example while someone waits for a single document.
 
         Returns:
             List of embedding vectors in same order as input
 
         Raises:
-            CircuitBreakerOpenError: If service is known to be unavailable
-            EmbeddingServiceError: If embedding fails after retries
+            CircuitBreakerOpenError: If service is known to be unavailable, or, as
+                EmbeddingUnavailableError, if it stays so for the whole retry budget
+            EmbeddingServiceError: If embedding fails otherwise
         """
         self._check_identity()
         prepared = self._prepare_texts(texts, role=role)
         results = []
-        with _request_priority(role):
+        with _embedding_call(role, retry_timeout):
             for _, batch in self._request_batches(prepared, role=role):
                 results.extend(await self._embed_prepared_batch(batch))
         return results
@@ -682,9 +863,14 @@ class EmbeddingClient:
             batches.append((start, batch))
         return batches
 
+    def _redact(self, text: str) -> str:
+        """Remove credentials from what a backend or an exception says."""
+        text = redact_url(text)
+        return re.sub("|".join(self._secrets), "<redacted>", text) if self._secrets else text
+
     def _raise_http_error(self, error: httpx.HTTPStatusError) -> NoReturn:
         status = error.response.status_code
-        reason = error.response.text[:200]
+        reason = self._redact(error.response.text)[:200]
         if status == 413:
             raise EmbeddingRequestTooLargeError(
                 f"Embedding backend rejected the request body (413): {reason}. "
@@ -692,9 +878,84 @@ class EmbeddingClient:
             ) from error
         if status in {400, 422}:
             raise EmbeddingInputRejectedError(status, reason) from error
+        unavailable = isinstance(error, _TransientGatewayError)
         if status >= 500:
-            self._record_failure()
-        raise EmbeddingServiceError(f"Embedding service error: {status} - {reason}") from error
+            # Another 5xx may be about one input, so indexing should go on with the
+            # next document, until enough of them in a row open the circuit. A
+            # query has to do without its vector either way.
+            unavailable |= self._record_failure() or _query_priority.get()
+        message = f"Embedding service error: {status} - {reason}"
+        if unavailable:
+            raise EmbeddingUnavailableError(self._shown_url, 0.0, message) from error
+        raise EmbeddingServiceError(message) from error
+
+    async def _send(self, payload: dict[str, Any], operation_name: str) -> httpx.Response:
+        """POST a request body, retrying while the service is unavailable and the budget lasts.
+
+        No retry starts, or waits for its turn, after the budget has passed; one
+        under way may still use the request timeout. Document requests also wait
+        for an open circuit, since indexing should outlast an outage in which
+        queries of the same client gave up. A query never does.
+        """
+        interactive = _query_priority.get()
+        budget = _retry_timeout_override.get()
+        if budget is None:
+            budget = self.query_retry_timeout if interactive else self.document_retry_timeout
+        deadline = time.monotonic() + budget
+        delay = _INITIAL_RETRY_DELAY
+        failure: Exception | None = None
+        while True:
+            try:
+                self._check_circuit()
+                client = await self._get_client()
+                rest = None if failure is None else deadline - time.monotonic()
+                async with (
+                    asyncio.timeout(rest) as limit,
+                    self._request_limiter.acquire(interactive=interactive),
+                ):
+                    limit.reschedule(None)  # Only the wait for a slot is cut short.
+                    if failure is not None and time.monotonic() > deadline:
+                        break
+                    self._check_circuit()  # Others may have found the service down meanwhile.
+                    response = await client.post(f"{self.base_url}/v1/embeddings", json=payload)
+                if response.is_success:
+                    return response
+                transient = response.status_code in {429, 502, 503, 504}
+                # raise_for_status() would quote the URL with any credentials in it.
+                raise (_TransientGatewayError if transient else httpx.HTTPStatusError)(
+                    f"The embedding service answered {response.status_code}",
+                    request=response.request,
+                    response=response,
+                )
+            except TimeoutError:
+                if failure is None or not limit.expired():
+                    raise
+                break
+            except CircuitBreakerOpenError as error:
+                if interactive:
+                    raise
+                failure, wait = error, error.retry_after
+            except (
+                httpx.NetworkError,
+                httpx.RemoteProtocolError,
+                httpx.TimeoutException,
+                _TransientGatewayError,
+            ) as error:
+                failure, wait = error, delay
+                if isinstance(error, _TransientGatewayError):
+                    wait = max(wait, _retry_after_seconds(error.response))
+                delay = min(delay * 2, _MAX_RETRY_DELAY)
+            if time.monotonic() + wait > deadline:
+                break
+            logger.warning(
+                "Retrying %s in %.1fs: %s: %s",
+                operation_name,
+                wait,
+                type(failure).__name__,
+                self._redact(str(failure)),
+            )
+            await asyncio.sleep(wait)
+        raise failure
 
     async def _post_embeddings(
         self, payload: dict[str, Any], count: int, operation_name: str
@@ -704,69 +965,37 @@ class EmbeddingClient:
         HTTP and response failures raise embedding errors; anything else propagates.
         Errors never quote the body, which may hold user content or image data.
         """
-        # Check circuit breaker before attempting request
-        self._check_circuit()
-
-        client = await self._get_client()
-
-        # Transient errors worth retrying
-        transient_exceptions = (httpx.ConnectError, httpx.TimeoutException, _TransientGatewayError)
-        interactive = _query_priority.get()
-        not_before = 0.0
-
-        async def make_request() -> httpx.Response:
-            """Make the embedding request (can be retried on transient errors)."""
-            nonlocal not_before
-            # The retry backoff has already elapsed; wait out the rest of a Retry-After.
-            remaining = not_before - time.monotonic()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            async with self._request_limiter.acquire(interactive=interactive):
-                resp = await client.post(
-                    f"{self.base_url}/v1/embeddings",
-                    json=payload,
-                )
-            if resp.status_code in {429, 502, 503, 504}:
-                not_before = time.monotonic() + _retry_after_seconds(resp)
-                raise _TransientGatewayError(
-                    f"Transient embedding gateway error ({resp.status_code})",
-                    request=resp.request,
-                    response=resp,
-                )
-            resp.raise_for_status()
-            return resp
-
         try:
-            resp = await retry_operation(
-                make_request,
-                max_retries=2,  # Total 3 attempts (1 + 2 retries)
-                retry_exceptions=transient_exceptions,
-                initial_delay=1.0,
-                max_delay=4.0,
-                operation_name=operation_name,
-            )
-        except httpx.ConnectError as e:
+            resp = await self._send(payload, operation_name)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             # Connection failed after all retries - record failure for circuit breaker
             self._record_failure()
-            raise EmbeddingServiceError(
-                f"Cannot connect to embedding service at {self.base_url} after retries. "
+            raise EmbeddingUnavailableError(
+                self._shown_url,
+                0.0,
+                f"Cannot connect to embedding service at {self._shown_url} after retries. "
                 f"Ensure the server is running with an embedding model loaded. "
-                f"Error: {e}"
+                f"Error: {self._redact(str(e))}",
             ) from e
         except httpx.TimeoutException as e:
             # Timeout after all retries - record failure for circuit breaker
             self._record_failure()
-            raise EmbeddingServiceError(
+            raise EmbeddingUnavailableError(
+                self._shown_url,
+                0.0,
                 f"Embedding service timed out after {self.timeout}s (with retries). "
-                f"The server may be overloaded or the batch is too large."
+                f"The server may be overloaded or the batch is too large.",
             ) from e
         except httpx.HTTPStatusError as e:
             self._raise_http_error(e)
         except httpx.HTTPError as e:
             # Transport failures such as a reset connection; never quote the request body.
             self._record_failure()
-            raise EmbeddingServiceError(
-                f"Embedding request to {self.base_url} failed: {type(e).__name__}: {e}"
+            raise EmbeddingUnavailableError(
+                self._shown_url,
+                0.0,
+                f"Embedding request to {self._shown_url} failed: "
+                f"{type(e).__name__}: {self._redact(str(e))}",
             ) from e
 
         # Success - reset circuit breaker
@@ -909,6 +1138,8 @@ class EmbeddingClient:
                     index, role, size, self.max_input_bytes, "UTF-8 bytes"
                 )
         if self.max_input_tokens is not None or self.input_encoding == "token_ids":
+            if self._cannot_reach_token_limit(text):
+                return
             assert self._tokenizer is not None
             if token_count is None:
                 token_count = len(
@@ -922,6 +1153,21 @@ class EmbeddingClient:
                 raise ValueError(f"Embedding token-ID input {index} encodes to an empty sequence")
             if self.max_input_tokens is not None and size > self.max_input_tokens:
                 raise EmbeddingInputTooLongError(index, role, size, self.max_input_tokens, "tokens")
+
+    def _cannot_reach_token_limit(self, text: str) -> bool:
+        """Whether a text is short enough to skip counting its tokens.
+
+        Besides special tokens, a tokenizer emits at most one for each byte that
+        its steps make of the text (see _BYTE_GROWTH).
+        """
+        if self.max_input_tokens is None or self.input_encoding != "text":
+            return False
+        bound = _MAX_BYTE_GROWTH * len(text.encode("utf-8")) + self.reserved_tokens
+        return (
+            bound <= self.max_input_tokens
+            and self._special_tokens is not None
+            and bound + self._special_tokens <= self.max_input_tokens
+        )
 
     @staticmethod
     def _token_boundary(encoding: Any, prefix_length: int, body_length: int, budget: int) -> int:
@@ -939,7 +1185,7 @@ class EmbeddingClient:
                 end = max(end, token_end - prefix_length)
         return end
 
-    def split_text(
+    def split_text(  # noqa: PLR0912, PLR0915 - every limit bounds the same window
         self,
         text: str,
         *,
@@ -981,6 +1227,12 @@ class EmbeddingClient:
             # Every UTF-8 character needs at least one byte. Bound the source
             # slice before encoding so byte-only limits also do linear work.
             max_window = min(max_window, byte_budget)
+        if (
+            len(text) <= max_window
+            and (not self.max_input_bytes or len(text.encode("utf-8")) <= byte_budget)
+            and self._cannot_reach_token_limit(prefix + text + suffix)
+        ):
+            return [EmbeddingSpan(0, len(text), text)]
         window = max_window
         frame_tokens = 0
         suffix_tokens = 0
@@ -1173,7 +1425,7 @@ class EmbeddingClient:
         immutable identity and reject mutation.
         """
         async with self._identity_lock:
-            if self._identity is None:
+            if not self._identity_probed:
                 # A diagnostic sentence can exceed an intentionally small input
                 # limit even when ordinary short documents are perfectly valid.
                 token = _identity_probe.set(True)
@@ -1181,9 +1433,21 @@ class EmbeddingClient:
                     await self.embed_single("x")
                 finally:
                     _identity_probe.reset(token)
-                self._identity = self._configured_identity()
+                self._identity = self._identity or self._configured_identity()
+                self._identity_probed = True
             self._check_identity()
+            assert self._identity is not None
             return self._identity
+
+    def adopt_identity(self, identity: EmbeddingIdentity) -> None:
+        """Bind an identity whose dimension a ready index already confirms, without a probe.
+
+        Every response is still checked against that dimension, and
+        resolve_identity() still probes before a new index is built.
+        """
+        if self._identity is None and self._configured_identity() == identity:
+            self._identity = identity
+        self._check_identity()
 
     async def discover_model_info(self) -> dict[str, Any]:
         """Ask the backend which models it serves and, where supported, its health.
@@ -1196,14 +1460,15 @@ class EmbeddingClient:
             response.raise_for_status()
             models = [item["id"] for item in response.json()["data"]]
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
-            raise EmbeddingServiceError(f"Cannot list embedding models: {error}") from error
+            message = f"Cannot list embedding models: {self._redact(str(error))}"
+            raise EmbeddingServiceError(message) from error
         health = None
         try:
             response = await client.get(f"{self.base_url}/health", timeout=min(self.timeout, 5.0))
             response.raise_for_status()
             health = response.json()
-        except (httpx.HTTPError, ValueError):
-            logger.debug("Embedding backend health is unavailable", exc_info=True)
+        except (httpx.HTTPError, ValueError) as error:
+            logger.debug("Embedding backend health is unavailable: %s", self._redact(str(error)))
         return {
             "model": self.model,
             "model_available": self.model in models,
@@ -1234,7 +1499,12 @@ class EmbeddingClient:
         return self._embedding_cache
 
     async def embed_single(
-        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+        self,
+        text: str,
+        *,
+        role: EmbeddingRole = "document",
+        instruction: str | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         """
         Embed a single text.
@@ -1242,42 +1512,50 @@ class EmbeddingClient:
         Args:
             text: Text to embed
             instruction: Request "instruction" replacing the role's configured one.
+            retry_timeout: See embed_batch().
 
         Returns:
             Embedding vector
         """
         token = _instruction_override.set(instruction) if instruction is not None else None
         try:
-            results = await self.embed_batch([text], role=role)
+            results = await self.embed_batch(
+                [text], role=role, **given(retry_timeout=retry_timeout)
+            )
         finally:
             if token is not None:
                 _instruction_override.reset(token)
         return results[0]
 
-    async def _get_cache_lock(self) -> asyncio.Lock:
-        """Get or create cache lock for the current event loop (thread-safe)."""
-        if self._cache_lock is None:
-            # Use threading lock for double-checked locking to prevent race condition
-            # where multiple coroutines could create separate asyncio.Locks
-            with self._cache_lock_init:
-                if self._cache_lock is None:
-                    self._cache_lock = asyncio.Lock()
-        return self._cache_lock
+    def _cached_query(self, key: str) -> list[float] | None:
+        vector = self._query_cache.get(key)
+        if vector is not None:
+            self._query_cache.move_to_end(key)  # Eviction removes the least recently used.
+        return vector
 
     async def embed_single_cached(
-        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+        self,
+        text: str,
+        *,
+        role: EmbeddingRole = "document",
+        instruction: str | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         """
-        Embed a single text with in-memory caching (for query use).
+        Embed a single text with caching (for query use).
 
-        Thread-safe via asyncio.Lock to prevent duplicate API calls.
+        Vectors are kept in memory and, when a cache namespace is configured, in
+        the persistent cache, whose keys are hashes: it never stores the text.
+        Concurrent calls for one text share a single request.
 
         Args:
             text: Text to embed
+            retry_timeout: See embed_batch().
 
         Returns:
             Embedding vector (from cache or freshly computed)
         """
+        _check_retry_timeout(retry_timeout)
         self._check_identity()
         # Use SHA256 for better collision resistance (full 64 chars for consistency
         # with EmbeddingCache which uses vector_core.utils.hashing.hash_content)
@@ -1285,29 +1563,35 @@ class EmbeddingClient:
         cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
 
         # Lock-free check first (common case - cache hit)
-        if cache_key in self._query_cache:
-            return self._query_cache[cache_key]
+        if (cached := self._cached_query(cache_key)) is not None:
+            return cached
 
         # Lock for cache miss to prevent duplicate API calls
-        lock = await self._get_cache_lock()
+        lock = self._query_locks.setdefault((role, instruction, effective), asyncio.Lock())
         async with lock:
             # Double-check after acquiring lock
             cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
-            if cache_key in self._query_cache:
-                return self._query_cache[cache_key]
+            if (cached := self._cached_query(cache_key)) is not None:
+                return cached
 
-            # Overrides of embed_single without the instruction keyword keep working.
-            extra = {} if instruction is None else {"instruction": instruction}
-            result = await self.embed_single(text, role=role, **extra)
+            def disk_key() -> str:
+                return self._persistent_cache_key(effective, role=role, instruction=instruction)
+
+            result = None
+            cache = await self._get_embedding_cache()
+            if cache is not None and self.dim > 0:
+                result = (await self._read_vectors(cache, [disk_key()]) or {}).get(disk_key())
+            if result is None:
+                result = await self.embed_single(
+                    text, role=role, **given(instruction=instruction, retry_timeout=retry_timeout)
+                )
+                if cache is not None and self.dim > 0:
+                    await self._store_vectors(cache, {disk_key(): result}, wait=False)
             # Auto-detection may have resolved the dimension during this request.
             cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
 
-            # LRU-style eviction
             if len(self._query_cache) >= self._cache_max_size:
-                # Remove oldest entry (first key in dict)
-                oldest = next(iter(self._query_cache))
-                del self._query_cache[oldest]
-
+                self._query_cache.popitem(last=False)
             self._query_cache[cache_key] = result
             return result
 
@@ -1345,6 +1629,7 @@ class EmbeddingClient:
         progress_cb: Callable[[int, int], None] | None = None,
         *,
         role: EmbeddingRole = "document",
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
         """
         Embed all texts with concurrent batching.
@@ -1358,16 +1643,18 @@ class EmbeddingClient:
                 invocation is always (total, total).
             role: ``"query"`` requests are served before document requests at
                 the cross-process global concurrency limit.
+            retry_timeout: See embed_batch(). It applies to each request.
 
         Returns:
             List of embedding vectors in same order as input texts
         """
+        _check_retry_timeout(retry_timeout)
         if not texts:
             return []
 
         self._check_identity()
         effective_texts = self._prepare_texts(texts, role=role)
-        with _request_priority(role):
+        with _embedding_call(role, retry_timeout):
             return await self._embed_all_effective(
                 effective_texts, _without_priority(progress_cb), role=role
             )
@@ -1381,35 +1668,33 @@ class EmbeddingClient:
     ) -> list[list[float]]:
         """Embed prepared inputs, reusing the persistent cache when it is enabled."""
         cache = await self._get_embedding_cache()
-        if cache is not None:
-            if self.dim > 0:
-                return await self._embed_all_cached(
-                    effective_texts, cache, progress_cb=progress_cb, role=role
-                )
-            unique_texts = list(dict.fromkeys(effective_texts))
-            text_counts = Counter(effective_texts)
-            unique_embeddings = await self._embed_all_uncached(
-                unique_texts,
-                progress_cb=progress_cb,
-                progress_weights=[text_counts[text] for text in unique_texts],
-                progress_total=len(effective_texts),
-                role=role,
+        if cache is None:
+            return await self._embed_all_uncached(
+                effective_texts, progress_cb=progress_cb, role=role
             )
-            by_text = dict(zip(unique_texts, unique_embeddings, strict=True))
-            embeddings = [by_text[text] for text in effective_texts]
-            try:
-                await self._write_cache_entries(cache, unique_texts, unique_embeddings, role=role)
-            except Exception:
-                logger.warning(
-                    "Persistent embedding cache write failed; continuing without it",
-                    exc_info=True,
-                )
-                self._persistent_cache_failed = True
-                cache.close()
-                self._embedding_cache = None
-            return embeddings
+        if self.dim > 0:
+            return await self._embed_all_cached(
+                effective_texts, cache, progress_cb=progress_cb, role=role
+            )
+        # Keys need the dimension, which the first response resolves.
+        unique_texts = list(dict.fromkeys(effective_texts))
+        text_counts = Counter(effective_texts)
 
-        return await self._embed_all_uncached(effective_texts, progress_cb=progress_cb, role=role)
+        async def store(start: int, vectors: list[list[float]]) -> None:
+            texts = unique_texts[start : start + len(vectors)]
+            keys = [self._persistent_cache_key(text, role=role) for text in texts]
+            await self._store_vectors(cache, dict(zip(keys, vectors, strict=True)))
+
+        unique_embeddings = await self._embed_all_uncached(
+            unique_texts,
+            progress_cb=progress_cb,
+            progress_weights=[text_counts[text] for text in unique_texts],
+            progress_total=len(effective_texts),
+            role=role,
+            on_batch=store,
+        )
+        by_text = dict(zip(unique_texts, unique_embeddings, strict=True))
+        return [by_text[text] for text in effective_texts]
 
     async def _embed_all_uncached(
         self,
@@ -1420,8 +1705,12 @@ class EmbeddingClient:
         initial_completed: int = 0,
         progress_total: int | None = None,
         role: EmbeddingRole = "document",
+        on_batch: Callable[[int, list[list[float]]], Awaitable[None]] | None = None,
     ) -> list[list[float]]:
-        """Embed all supplied effective texts with the existing batch scheduler."""
+        """Embed all supplied effective texts with the existing batch scheduler.
+
+        ``on_batch`` receives each batch's start index and vectors as it completes.
+        """
         total = len(texts)
         weights = progress_weights or [1] * total
         completed = initial_completed
@@ -1434,6 +1723,8 @@ class EmbeddingClient:
         ) -> tuple[int, list[list[float]]]:
             nonlocal completed
             result = await self._embed_batch_with_semaphore(batch_start, batch, semaphore)
+            if on_batch is not None:
+                await on_batch(batch_start, result[1])
             completed += sum(weights[batch_start : batch_start + len(batch)])
             if progress_cb:
                 progress_cb(completed, callback_total)
@@ -1449,7 +1740,7 @@ class EmbeddingClient:
         tasks = [embed_with_progress(batch_idx, batch, semaphore) for batch_idx, batch in batches]
 
         # Gather results (concurrent execution up to semaphore limit)
-        results = await asyncio.gather(*tasks)
+        results = await _gather_or_cancel(tasks)
 
         # Sort by batch index to maintain order
         sorted_results = sorted(results, key=lambda x: x[0])
@@ -1461,26 +1752,57 @@ class EmbeddingClient:
 
         return embeddings
 
-    async def _write_cache_entries(
-        self,
-        cache: EmbeddingCache,
-        effective_texts: list[str],
-        embeddings: list[list[float]],
-        *,
-        role: EmbeddingRole = "document",
+    async def _read_vectors(
+        self, cache: EmbeddingCache, keys: list[str]
+    ) -> dict[str, list[float]] | None:
+        """Read persisted vectors; None if the cache failed and was dropped."""
+        try:
+            return await asyncio.to_thread(cache.get_many, keys, expected_dim=self.dim)
+        except Exception:
+            self._drop_persistent_cache(cache, "read")
+            return None
+
+    async def _store_vectors(
+        self, cache: EmbeddingCache, entries: dict[str, list[float]], *, wait: bool = True
     ) -> None:
-        if not self.cache_namespace or self.dim <= 0:
+        """Persist the vectors of a finished request, so a later failure cannot lose them."""
+        if self._persistent_cache_failed:
             return
-        entries = {
-            self._persistent_cache_key(text, role=role): embedding
-            for text, embedding in zip(effective_texts, embeddings, strict=True)
-        }
-        await asyncio.to_thread(
-            cache.set_many, entries, expected_dim=self.dim, namespace=self.cache_namespace
+
+        async def write() -> None:
+            try:
+                await asyncio.to_thread(
+                    cache.set_many,
+                    entries,
+                    expected_dim=self.dim,
+                    namespace=self.cache_namespace,
+                    wait=wait,
+                )
+            except Exception:
+                self._drop_persistent_cache(cache, "write")
+
+        writing = asyncio.create_task(write())
+        try:
+            await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            # Another batch failed or the caller gave up, but these vectors are complete.
+            await asyncio.wait([writing])
+            raise
+
+    def _drop_persistent_cache(self, cache: EmbeddingCache, action: str) -> None:
+        logger.warning(
+            "Persistent embedding cache %s failed; continuing without it", action, exc_info=True
         )
+        self._persistent_cache_failed = True
+        cache.close()
+        self._embedding_cache = None
 
     def _persistent_cache_key(
-        self, effective_text: str, *, role: EmbeddingRole = "document"
+        self,
+        effective_text: str,
+        *,
+        role: EmbeddingRole = "document",
+        instruction: str | None = None,
     ) -> str:
         """Key the exact input sent to an explicit deployment, wherever it is served.
 
@@ -1495,7 +1817,8 @@ class EmbeddingClient:
             ).ids
             payload = json.dumps(ids)
         profile = self._configured_identity().document_fingerprint
-        instruction = self._request_instruction(role)
+        if instruction is None:
+            instruction = self._request_instruction(role)
         if instruction is not None:
             profile += f"\0{instruction}"
         return EmbeddingCache.make_key(
@@ -1519,16 +1842,8 @@ class EmbeddingClient:
         assert self.cache_namespace is not None
         keys = [self._persistent_cache_key(text, role=role) for text in effective_texts]
         unique_keys = list(dict.fromkeys(keys))
-        try:
-            cached = await asyncio.to_thread(cache.get_many, unique_keys, expected_dim=self.dim)
-        except Exception:
-            logger.warning(
-                "Persistent embedding cache read failed; continuing without it",
-                exc_info=True,
-            )
-            self._persistent_cache_failed = True
-            cache.close()
-            self._embedding_cache = None
+        cached = await self._read_vectors(cache, unique_keys)
+        if cached is None:
             return await self._embed_all_uncached(
                 effective_texts, progress_cb=progress_cb, role=role
             )
@@ -1540,6 +1855,11 @@ class EmbeddingClient:
         if missing_keys:
             if progress_cb and cached_count:
                 progress_cb(cached_count, len(keys))
+
+            async def store(start: int, vectors: list[list[float]]) -> None:
+                batch = missing_keys[start : start + len(vectors)]
+                await self._store_vectors(cache, dict(zip(batch, vectors, strict=True)))
+
             missing_vectors = await self._embed_all_uncached(
                 [key_to_text[key] for key in missing_keys],
                 progress_cb=progress_cb,
@@ -1547,21 +1867,9 @@ class EmbeddingClient:
                 initial_completed=cached_count,
                 progress_total=len(keys),
                 role=role,
+                on_batch=store,
             )
-            fresh = dict(zip(missing_keys, missing_vectors, strict=True))
-            try:
-                await asyncio.to_thread(
-                    cache.set_many, fresh, expected_dim=self.dim, namespace=self.cache_namespace
-                )
-            except Exception:
-                logger.warning(
-                    "Persistent embedding cache write failed; continuing without it",
-                    exc_info=True,
-                )
-                self._persistent_cache_failed = True
-                cache.close()
-                self._embedding_cache = None
-            cached.update(fresh)
+            cached.update(zip(missing_keys, missing_vectors, strict=True))
 
         result = [cached[key] for key in keys]
         if progress_cb and not missing_keys:
@@ -1686,14 +1994,37 @@ class EmbeddingClient:
         instruction: str | None = None,
         media_store: MediaStore | None = None,
         inline_bytes: Mapping[str, bytes] | None = None,
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
         """Embed text and image inputs, one input per request.
 
         Image bytes come from ``inline_bytes`` (for ephemeral query images)
         before ``media_store``, which defaults to the client's store. Text parts
         are sent without role prefixes; the request instruction formats them.
+        ``retry_timeout`` applies to each request (see embed_batch()).
         """
-        items = list(items)
+        return await self._embed_multimodal(
+            list(items),
+            is_query=is_query,
+            instruction=instruction,
+            media_store=media_store,
+            inline_bytes=inline_bytes,
+            retry_timeout=retry_timeout,
+        )
+
+    async def _embed_multimodal(
+        self,
+        items: list[MultimodalInput],
+        *,
+        is_query: bool,
+        instruction: str | None,
+        media_store: MediaStore | None,
+        inline_bytes: Mapping[str, bytes] | None,
+        retry_timeout: float | None,
+        on_vector: Callable[[MultimodalInput, list[float]], Awaitable[None]] | None = None,
+    ) -> list[list[float]]:
+        """embed_multimodal(), passing each vector to ``on_vector`` as it completes."""
+        _check_retry_timeout(retry_timeout)
         if not items:
             return []
         self._check_identity()
@@ -1704,10 +2035,13 @@ class EmbeddingClient:
 
         async def embed(item: MultimodalInput) -> list[float]:
             async with semaphore:
-                return await self._embed_multimodal_item(item, effective, store, inline_bytes)
+                vector = await self._embed_multimodal_item(item, effective, store, inline_bytes)
+            if on_vector is not None:
+                await on_vector(item, vector)
+            return vector
 
-        with _request_priority("query" if is_query else "document"):
-            return list(await asyncio.gather(*(embed(item) for item in items)))
+        with _embedding_call("query" if is_query else "document", retry_timeout):
+            return await _gather_or_cancel(embed(item) for item in items)
 
     async def embed_multimodal_single(
         self,
@@ -1717,6 +2051,7 @@ class EmbeddingClient:
         instruction: str | None = None,
         media_store: MediaStore | None = None,
         inline_bytes: Mapping[str, bytes] | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         vectors = await self.embed_multimodal(
             [item],
@@ -1724,6 +2059,7 @@ class EmbeddingClient:
             instruction=instruction,
             media_store=media_store,
             inline_bytes=inline_bytes,
+            **given(retry_timeout=retry_timeout),
         )
         return vectors[0]
 
@@ -1735,8 +2071,10 @@ class EmbeddingClient:
         instruction: str | None = None,
         media_store: MediaStore | None = None,
         inline_bytes: Mapping[str, bytes] | None = None,
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
         """Like embed_multimodal(), reusing the opt-in persistent cache."""
+        _check_retry_timeout(retry_timeout)
         items = list(items)
         if not items:
             return []
@@ -1752,46 +2090,27 @@ class EmbeddingClient:
         cached: dict[str, list[float]] = {}
         # Keys need the dimension, which the first response may resolve.
         if cache is not None and self.dim > 0:
-            try:
-                cached = await asyncio.to_thread(
-                    cache.get_many, list(dict.fromkeys(map(key, items))), expected_dim=self.dim
-                )
-            except Exception:
-                self._drop_persistent_cache(cache, "read")
-                cache = None
+            cached = await self._read_vectors(cache, list(dict.fromkeys(map(key, items)))) or {}
+
+        async def store(item: MultimodalInput, vector: list[float]) -> None:
+            if cache is not None:
+                await self._store_vectors(cache, {key(item): vector}, wait=not is_query)
+
         # Without hits, keys are unneeded, and they need a cache and a resolved dimension.
         missing = list(
             dict.fromkeys(item for item in items if not cached or key(item) not in cached)
         )
-        fresh: dict[MultimodalInput, list[float]] = {}
-        if missing:
-            vectors = await self.embed_multimodal(
-                missing,
-                is_query=is_query,
-                instruction=effective,
-                media_store=media_store,
-                inline_bytes=inline_bytes,
-            )
-            fresh = dict(zip(missing, vectors, strict=True))
-        if cache is not None and fresh and self.dim > 0:
-            try:
-                await asyncio.to_thread(
-                    cache.set_many,
-                    {key(item): vector for item, vector in fresh.items()},
-                    expected_dim=self.dim,
-                    namespace=self.cache_namespace,
-                )
-            except Exception:
-                self._drop_persistent_cache(cache, "write")
-        return [fresh[item] if item in fresh else cached[key(item)] for item in items]
-
-    def _drop_persistent_cache(self, cache: EmbeddingCache, action: str) -> None:
-        logger.warning(
-            "Persistent embedding cache %s failed; continuing without it", action, exc_info=True
+        vectors = await self._embed_multimodal(
+            missing,
+            is_query=is_query,
+            instruction=effective,
+            media_store=media_store,
+            inline_bytes=inline_bytes,
+            retry_timeout=retry_timeout,
+            on_vector=store,
         )
-        self._persistent_cache_failed = True
-        cache.close()
-        self._embedding_cache = None
+        fresh = dict(zip(missing, vectors, strict=True))
+        return [fresh[item] if item in fresh else cached[key(item)] for item in items]
 
     async def embed_multimodal_single_cached(
         self,
@@ -1801,6 +2120,7 @@ class EmbeddingClient:
         instruction: str | None = None,
         media_store: MediaStore | None = None,
         inline_bytes: Mapping[str, bytes] | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         vectors = await self.embed_multimodal_cached(
             [item],
@@ -1808,6 +2128,7 @@ class EmbeddingClient:
             instruction=instruction,
             media_store=media_store,
             inline_bytes=inline_bytes,
+            **given(retry_timeout=retry_timeout),
         )
         return vectors[0]
 
@@ -1884,6 +2205,8 @@ class SyncEmbeddingClient:
         document_request_instruction: str | None = None,
         dimensions_param: int | None = None,
         api_key: str | None = None,
+        document_retry_timeout: float | None = None,
+        query_retry_timeout: float | None = None,
     ) -> None:
         self._client = EmbeddingClient(
             base_url=base_url,
@@ -1914,6 +2237,8 @@ class SyncEmbeddingClient:
             document_request_instruction=document_request_instruction,
             dimensions_param=dimensions_param,
             api_key=api_key,
+            document_retry_timeout=document_retry_timeout,
+            query_retry_timeout=query_retry_timeout,
         )
         self._bridge = _SyncAsyncBridge()
 
@@ -1948,22 +2273,42 @@ class SyncEmbeddingClient:
         return self._client.split_text(text, role=role, context_prefix=context_prefix)
 
     def embed_batch(
-        self, texts: list[str], *, role: EmbeddingRole = "document"
+        self,
+        texts: list[str],
+        *,
+        role: EmbeddingRole = "document",
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
-        return self._bridge.run(self._client.embed_batch(texts, role=role))
+        return self._bridge.run(
+            self._client.embed_batch(texts, role=role, **given(retry_timeout=retry_timeout))
+        )
 
     def embed_single(
-        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+        self,
+        text: str,
+        *,
+        role: EmbeddingRole = "document",
+        instruction: str | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         return self._bridge.run(
-            self._client.embed_single(text, role=role, instruction=instruction)
+            self._client.embed_single(
+                text, role=role, instruction=instruction, **given(retry_timeout=retry_timeout)
+            )
         )
 
     def embed_single_cached(
-        self, text: str, *, role: EmbeddingRole = "document", instruction: str | None = None
+        self,
+        text: str,
+        *,
+        role: EmbeddingRole = "document",
+        instruction: str | None = None,
+        retry_timeout: float | None = None,
     ) -> list[float]:
         return self._bridge.run(
-            self._client.embed_single_cached(text, role=role, instruction=instruction)
+            self._client.embed_single_cached(
+                text, role=role, instruction=instruction, **given(retry_timeout=retry_timeout)
+            )
         )
 
     def embed_all(
@@ -1972,8 +2317,13 @@ class SyncEmbeddingClient:
         progress_cb: Callable[[int, int], None] | None = None,
         *,
         role: EmbeddingRole = "document",
+        retry_timeout: float | None = None,
     ) -> list[list[float]]:
-        return self._bridge.run(self._client.embed_all(texts, progress_cb=progress_cb, role=role))
+        return self._bridge.run(
+            self._client.embed_all(
+                texts, progress_cb=progress_cb, role=role, **given(retry_timeout=retry_timeout)
+            )
+        )
 
     def close(self) -> None:
         if self._bridge._closed:

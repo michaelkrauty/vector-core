@@ -2,14 +2,14 @@
 
 import math
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from vector_core.embeddings.tokenization import (
-    CAMEL_CASE_PATTERN,
     DEFAULT_STOP_TOKENS,
-    IDENTIFIER_PATTERN,
     FuzzyCandidateIndex,
+    correctable_tokens,
+    default_tokenize,
 )
 
 
@@ -19,6 +19,24 @@ class SparseVector:
 
     indices: list[int]
     values: list[float]
+
+    @classmethod
+    def from_weights(cls, weights: Mapping[int, float]) -> "SparseVector":
+        """Build a vector from weights by index, in the index order Qdrant requires."""
+        indices = sorted(weights)
+        return cls(indices=indices, values=[weights[index] for index in indices])
+
+
+def bm25_weight(count: int, length: int, average_length: float, k1: float, b: float) -> float:
+    """BM25 weight of a term that occurs ``count`` times in a document.
+
+    It saturates with the count, sooner for a lower ``k1``, and ``b`` sets how
+    much a document longer than average is discounted. Without a known average
+    every document counts as average.
+    """
+    relative_length = length / average_length if average_length > 0 else 1.0
+    # In this order, not even the largest k1 can make it infinite.
+    return count * ((k1 + 1) / (count + k1 * (1 - b + b * relative_length)))
 
 
 class SparseVectorizer:
@@ -65,39 +83,11 @@ class SparseVectorizer:
         """
         Tokenize text.
 
-        Uses custom tokenizer if provided, otherwise default tokenization:
-        - Split on non-alphanumeric
-        - Handle camelCase and snake_case
-        - Lowercase and filter
+        Uses custom tokenizer if provided, otherwise default_tokenize().
         """
-        if self._custom_tokenizer:
-            return self._custom_tokenizer(text)
-
-        # Split on non-alphanumeric, keeping underscores
-        raw_tokens = IDENTIFIER_PATTERN.findall(text)
-
-        tokens = []
-        for token in raw_tokens:
-            # Split camelCase: getUserData -> get, User, Data
-            parts = CAMEL_CASE_PATTERN.findall(token)
-            if parts:
-                tokens.extend(parts)
-            else:
-                # snake_case or single word
-                tokens.extend(token.split("_"))
-
-        # Normalize and filter
-        result = []
-        for token in tokens:
-            normalized = token.lower()
-            if (
-                len(normalized) >= self.min_token_length
-                and normalized not in self.stop_tokens
-                and not normalized.isdigit()
-            ):
-                result.append(normalized)
-
-        return result
+        return default_tokenize(
+            text, self.min_token_length, self.stop_tokens, self._custom_tokenizer
+        )
 
     def fit(self, documents: list[str]) -> None:
         """
@@ -223,35 +213,14 @@ class SparseVectorizer:
         Returns:
             Sparse vector representation
         """
-        tokens = self._tokenize(text)
-        if not tokens:
-            return SparseVector(indices=[], values=[])
-
-        # Term frequency
-        tf = Counter(tokens)
-
-        indices = []
-        values = []
-
-        for token, count in tf.items():
-            if token in self._vocab:
-                idx = self._vocab[token]
-                # TF-IDF: tf * idf (using log-normalized TF)
-                tf_weight = 1 + math.log(count) if count > 0 else 0
-                idf_weight = self._idf.get(token, 1.0)
-                weight = tf_weight * idf_weight
-
-                indices.append(idx)
-                values.append(weight)
-
-        # Sort by index for Qdrant
-        if indices:
-            pairs = sorted(zip(indices, values, strict=True))
-            sorted_indices, sorted_values = zip(*pairs, strict=True)
-            indices = list(sorted_indices)
-            values = list(sorted_values)
-
-        return SparseVector(indices=indices, values=values)
+        # TF-IDF: tf * idf (using log-normalized TF)
+        return SparseVector.from_weights(
+            {
+                self._vocab[token]: (1 + math.log(count)) * self._idf.get(token, 1.0)
+                for token, count in Counter(self._tokenize(text)).items()
+                if token in self._vocab
+            }
+        )
 
     def _find_fuzzy_match(
         self,
@@ -260,12 +229,9 @@ class SparseVectorizer:
         candidates: FuzzyCandidateIndex | None = None,
     ) -> tuple[str | None, float]:
         """
-        Find closest vocabulary token using Levenshtein similarity.
+        Find the closest vocabulary token (see FuzzyCandidateIndex.best_match).
 
-        Every vocabulary token within two characters of the token's length is
-        scored with levenshtein_similarity; the highest similarity that is at
-        least threshold wins, and ties go to the token that comes first in the
-        vocabulary's iteration order.
+        Ties go to the token that comes first in the vocabulary's iteration order.
 
         Args:
             token: Token to match
@@ -290,7 +256,7 @@ class SparseVectorizer:
         Vectorize a search query.
 
         For queries, uses simpler weighting (just presence, no TF).
-        Unknown tokens can be fuzzy-matched to closest vocabulary term.
+        Unknown tokens that may be misspelt can be matched to the closest vocabulary term.
 
         Args:
             query: Query string
@@ -301,54 +267,18 @@ class SparseVectorizer:
             Sparse vector representation
         """
         tokens = self._tokenize(query)
-        if not tokens:
-            return SparseVector(indices=[], values=[])
-
-        # Deduplicate by both token AND index
-        seen_tokens: set[str] = set()
-        seen_indices: set[int] = set()
-        indices: list[int] = []
-        values: list[float] = []
-        # Built on the first unknown token and reused for the rest of the query.
-        fuzzy_candidates: FuzzyCandidateIndex | None = None
-
-        for token in tokens:
-            if token in seen_tokens:
-                continue
-            seen_tokens.add(token)
-
-            if token in self._vocab:
-                # Exact match
-                idx = self._vocab[token]
-                if idx in seen_indices:
-                    continue
-                seen_indices.add(idx)
-                weight = self._idf.get(token, 1.0)
-                indices.append(idx)
-                values.append(weight)
-            elif fuzzy:
-                # Try fuzzy match
-                if fuzzy_candidates is None:
-                    fuzzy_candidates = FuzzyCandidateIndex(self._vocab)
-                match, similarity = self._find_fuzzy_match(token, fuzzy_threshold, fuzzy_candidates)
+        vocab = self._vocab
+        weights = {vocab[token]: self._idf.get(token, 1.0) for token in tokens if token in vocab}
+        if fuzzy and (misspelt := correctable_tokens(query, tokens, vocab)):
+            candidates = FuzzyCandidateIndex(vocab)
+            for token in misspelt:
+                match, similarity = self._find_fuzzy_match(token, fuzzy_threshold, candidates)
                 if match:
-                    idx = self._vocab[match]
-                    if idx in seen_indices:
-                        continue
-                    seen_indices.add(idx)
-                    # Discount weight by similarity
+                    idx = vocab[match]
+                    # Discount weight by similarity; an exact match keeps its full weight
                     weight = self._idf.get(match, 1.0) * similarity
-                    indices.append(idx)
-                    values.append(weight)
-
-        # Sort by index (required by Qdrant)
-        if indices:
-            pairs = sorted(zip(indices, values, strict=True))
-            sorted_indices, sorted_values = zip(*pairs, strict=True)
-            indices = list(sorted_indices)
-            values = list(sorted_values)
-
-        return SparseVector(indices=indices, values=values)
+                    weights[idx] = max(weight, weights.get(idx, 0.0))
+        return SparseVector.from_weights(weights)
 
     def save_vocab(self) -> dict:
         """Export vocabulary for persistence."""

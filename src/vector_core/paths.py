@@ -41,7 +41,7 @@ def get_cache_dir() -> Path:
     Cache directory is for data that can be regenerated:
     - Embedding cache (sqlite)
     - Search result cache
-    - TF-IDF vocabulary snapshots
+    - Vocabulary snapshots
 
     Returns:
         Path to cache directory (created if doesn't exist)

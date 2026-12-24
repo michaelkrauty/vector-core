@@ -14,7 +14,7 @@ from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.facts.database import FactStore
 from vector_core.glossary.store import GlossaryStore
 from vector_core.storage.hash_registry import HashRegistry
-from vector_core.utils.sqlite import SQLiteConfig
+from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore, keeps_open
 
 STORE_TYPES = (GlossaryStore, FactStore, GlobalVocabulary, EmbeddingCache, HashRegistry)
 
@@ -156,3 +156,32 @@ def test_journal_mode_busy_timeout_is_bounded(tmp_path, timeout_ms):
     finally:
         conn.close()
         holder.close()
+
+
+class _SlowStore(ThreadSafeSQLiteStore):
+    @keeps_open
+    def write(self, writing: threading.Event, release: threading.Event) -> None:
+        conn = self._get_conn()
+        with conn:
+            conn.execute("INSERT INTO items VALUES (1)")
+            writing.set()
+            assert release.wait(10)
+            conn.execute("INSERT INTO items VALUES (2)")
+
+
+def test_close_leaves_connections_to_a_running_method(tmp_path):
+    """Closing a connection that another thread is using can crash the interpreter."""
+    store = _SlowStore(tmp_path / "store.db")
+    store._get_conn().execute("CREATE TABLE items (value)")
+    writing, release = threading.Event(), threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(store.write, writing, release)
+        assert writing.wait(10)
+        store.close()
+        assert len(store._all_conns) == 2
+        release.set()
+        result.result(10)
+    assert not store._all_conns
+    assert store._get_conn().execute("SELECT value FROM items").fetchall() == [(1,), (2,)]
+    store.close()
+    assert not store._all_conns

@@ -14,7 +14,7 @@ writers on other machines do not participate in this local locking protocol.
 import asyncio
 import hashlib
 import logging
-from collections import OrderedDict
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
@@ -37,6 +37,7 @@ from qdrant_client.models import (
     Filter,
     FilterSelector,
     HasIdCondition,
+    HasVectorCondition,
     MatchAny,
     MatchValue,
     PayloadSchemaType,
@@ -68,10 +69,12 @@ from vector_core.storage.embedding_fragments import (
 )
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text as _resolve_shared
 from vector_core.storage.embedding_sources import stored_embedding_input, stored_embedding_text
-from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage
+from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage, sparse_indices
 from vector_core.utils.locking import async_file_lock
 
 logger = logging.getLogger(__name__)
+# Separate, so the operator command can silence what it prints from the plan itself
+_plan_logger = logger.getChild("plan")
 
 EMBEDDING_TEXT_KEY = "embedding_text"
 EMBEDDING_TEXT_FIELD_KEY = "embedding_text_field"
@@ -79,6 +82,9 @@ GENERATION_METADATA_KEY = "embedding_generation"
 _MAX_UPSERT_BYTES = 30 * 1024 * 1024
 # Bounds the source text one copy window expands into fragments.
 _MAX_WINDOW_CHARS = 8 * 1024 * 1024
+_PAGE_SOURCES = 64
+# Unlocked passes that embed what writers changed during a build
+_MAX_CATCH_UP_PASSES = 3
 _MANIFEST_SCHEMA = 2
 _MAX_SUPERSEDED = 32
 TextResolver = Callable[[dict[str, Any]], Awaitable[str | None]]
@@ -117,6 +123,33 @@ class MigrationPlan:
     media_sources: int = 0
     # Media sources the target cannot embed, copied without a dense vector.
     dormant_media_sources: int = 0
+    # Sources whose fragment group is damaged or incomplete, and derived fragments
+    # that no source accounts for. Publishing fails while there are any.
+    invalid_lineage_sources: int = 0
+    orphaned_fragments: int = 0
+    # Text sources without a sparse vector, which a copy retains. Publishing fails too.
+    missing_sparse_sources: int = 0
+
+    @property
+    def blockers(self) -> list[str]:
+        """What makes publishing fail, however long the build before it takes."""
+        found = []
+        if self.missing_sources:
+            found.append(
+                f"{self.missing_sources} sources have no recoverable text; publishing fails "
+                "unless a finalizer rebuilds them"
+            )
+        if self.invalid_lineage_sources or self.orphaned_fragments:
+            found.append(
+                f"{self.invalid_lineage_sources} sources and {self.orphaned_fragments} derived "
+                "fragments have invalid lineage; publishing fails until they are indexed again"
+            )
+        if self.missing_sparse_sources:
+            found.append(
+                f"{self.missing_sparse_sources} sources have no sparse vector; publishing fails "
+                "until they are indexed again"
+            )
+        return found
 
 
 @dataclass(frozen=True)
@@ -454,6 +487,7 @@ async def _update_manifest(storage: QdrantStorage, collection: str, **fields: An
 
 _DERIVED = FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0))
 _METADATA = FieldCondition(key="type", match=MatchValue(value="__metadata__"))
+_DORMANT = FieldCondition(key=EMBEDDING_DORMANT_KEY, match=MatchValue(value=True))
 
 
 async def _count_sources(client: Any, collection: str | None) -> int:
@@ -466,14 +500,18 @@ async def _count_sources(client: Any, collection: str | None) -> int:
 
 
 async def _source_pages(
-    client: Any, collection: str, limit: int, *, with_vectors: bool = True
+    storage: QdrantStorage, collection: str, *, with_vectors: list[str] | bool = False
 ) -> AsyncIterator[list[Any]]:
-    """Scroll canonical source points, without derived fragments or metadata."""
+    """Scroll canonical source points, without derived fragments or metadata.
+
+    A scan can outlast a connection, so every page asks for the current client.
+    """
     offset = None
     while True:
+        client = await storage.get_client()
         records, offset = await client.scroll(
             collection,
-            limit=limit,
+            limit=_PAGE_SOURCES,
             offset=offset,
             scroll_filter=Filter(must_not=[_DERIVED]),
             with_payload=True,
@@ -548,9 +586,7 @@ async def _has_revivable_media(client: Any, collection: str, identity: Embedding
             collection,
             limit=256,
             offset=offset,
-            scroll_filter=Filter(
-                must=[FieldCondition(key=EMBEDDING_DORMANT_KEY, match=MatchValue(value=True))]
-            ),
+            scroll_filter=Filter(must=[_DORMANT]),
             with_payload=True,
             with_vectors=False,
         )
@@ -665,27 +701,44 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     allow_skip: bool,
     child_payload: ChildPayload | None = None,
     vectorize: Vectorize | None = None,
-    copy_batch_points: int = 8,
+    copy_batch_points: int | None = None,
     reuse: bool = False,
     live: bool = False,
     on_window: Callable[[_CopyStats], Awaitable[None]] | None = None,
 ) -> _CopyStats:
     """Embed every source point into a generation.
 
-    ``reuse`` keeps the target's copies of unchanged sources. ``live`` leaves
-    out sources that are being replaced or have no readable text, for a later locked pass.
+    ``copy_batch_points`` sources are embedded together, by default as many as
+    keep every request slot of the embedder busy. ``reuse`` keeps the target's
+    copies of unchanged sources. ``live`` leaves out sources that are being
+    replaced or have no readable text, for a later locked pass.
     """
+    if copy_batch_points is None:
+        copy_batch_points = embedder.batch_size * embedder.concurrency if embedder else 1
     if copy_batch_points < 1:
         raise ValueError("copy_batch_points must be positive")
-    client = await storage.get_client()
     target = generation.physical_name
     stats = _CopyStats()
     pending: list[_PendingCopy] = []
+    left_out = 0
+
+    def leave_out(record: Any, problem: str) -> None:
+        """Report the first source a live pass cannot copy yet, as it may block publishing."""
+        nonlocal left_out
+        logger.log(
+            logging.DEBUG if left_out else logging.WARNING,
+            "Source %r of %s %s; publishing fails if that is still so after the build",
+            record.id,
+            source,
+            problem,
+            exc_info=logger.isEnabledFor(logging.DEBUG),
+        )
+        left_out += 1
 
     async def flush() -> None:
         if pending:
             await _copy_window(
-                client,
+                storage,
                 source,
                 target,
                 embedder,
@@ -699,15 +752,19 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
         if on_window is not None:
             await on_window(stats)
 
-    async for page in _source_pages(client, source, 64 if reuse else copy_batch_points):
+    # Dense vectors are embedded anew, so only the sparse ones are read.
+    async for page in _source_pages(storage, source, with_vectors=["sparse"]):
+        client = await storage.get_client()
         existing = {}
         stale: set[int | str] = set()
         if reuse and page:
+            # Only a media copy is checked for a dense vector (_copy_fits_space).
+            media_page = any(EMBEDDING_SOURCE_KEY in (record.payload or {}) for record in page)
             found = await client.retrieve(
                 target,
                 ids=[record.id for record in page],
                 with_payload=True,
-                with_vectors=["dense", "sparse"],
+                with_vectors=["dense", "sparse"] if media_page else ["sparse"],
             )
             existing = {record.id: record for record in found}
             # A copy that an interrupted replacement shrank to one point may still
@@ -729,6 +786,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                     await _verify_fragment_group(client, source, record.id, payload, marker)
             except (EmbeddingMigrationError, ValueError):
                 if live:
+                    leave_out(record, "has invalid fragment lineage")
                     continue
                 raise
             try:
@@ -740,7 +798,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 )
             except Exception:
                 if live:
-                    logger.debug("Leaving source %r for catch-up", record.id, exc_info=True)
+                    leave_out(record, "has no recoverable text")
                     continue
                 raise
             if media is None and text is None:
@@ -786,12 +844,12 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 await flush()
     await flush()
     if not live:
-        await _verify_fragment_orphans(client, source)
+        await _verify_fragment_orphans(await storage.get_client(), source)
     return stats
 
 
 async def _copy_window(  # noqa: PLR0917
-    client: Any,
+    storage: QdrantStorage,
     source: str,
     target: str,
     embedder: EmbeddingClient | None,
@@ -819,7 +877,7 @@ async def _copy_window(  # noqa: PLR0917
     if texts_window:
         assert embedder is not None
         batch.extend(
-            await _text_points(client, source, embedder, texts_window, child_payload, vectorize)
+            await _text_points(storage, source, embedder, texts_window, child_payload, vectorize)
         )
     if embed_media:
         assert embedder is not None
@@ -829,6 +887,7 @@ async def _copy_window(  # noqa: PLR0917
     # The target cannot embed these: keep their sources, without a dense vector,
     # so a later migration to a capable model embeds them again.
     batch.extend(_media_point(item, {}, dormant=True) for item in dormant)
+    client = await storage.get_client()  # Embedding can outlast a connection.
     await _upsert_copy_points(client, target, batch)
     for item in window:
         if item.replaces:
@@ -869,7 +928,7 @@ def _media_point(item: _PendingCopy, vector: dict[str, Any], *, dormant: bool) -
 
 
 async def _text_points(  # noqa: PLR0917
-    client: Any,
+    storage: QdrantStorage,
     source: str,
     embedder: EmbeddingClient,
     window: Sequence[_PendingCopy],
@@ -882,6 +941,7 @@ async def _text_points(  # noqa: PLR0917
     embedded = await embedder.embed_all(texts, role="document")
     if len(embedded) != len(texts):
         raise EmbeddingMigrationError("Embedding count does not match the copied source spans")
+    client = await storage.get_client()
     vectors = iter(embedded)
     batch: list[PointStruct] = []
     for item, group in zip(window, spans, strict=True):
@@ -1038,9 +1098,9 @@ async def _verify_fragment_group(
         raise EmbeddingMigrationError("Embedding fragment group leaves source uncovered")
 
 
-async def _verify_fragment_orphans(client: Any, source: str) -> None:
-    """Detect orphan groups with small marker-only lookups and bounded caching."""
-    parents: OrderedDict[int | str, dict[str, Any]] = OrderedDict()
+async def _fragment_faults(client: Any, source: str) -> AsyncIterator[str]:
+    """Describe each derived fragment its parent does not account for, reading markers only."""
+    parents: dict[int | str, dict[str, Any] | None] = {}
     offset = None
     while True:
         records, offset = await client.scroll(
@@ -1049,44 +1109,42 @@ async def _verify_fragment_orphans(client: Any, source: str) -> None:
             offset=offset,
             with_vectors=False,
             with_payload=[FRAGMENT_KEY],
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0)),
-                ]
-            ),
+            scroll_filter=Filter(must=[_DERIVED]),
         )
-        for record in records:
-            marker = fragment_marker(record.payload or {})
+        markers = [_marker_or_none(record) for record in records]
+        wanted = dict.fromkeys(marker["parent_id"] for marker in markers if marker)
+        if missing := [parent_id for parent_id in wanted if parent_id not in parents]:
+            found = await client.retrieve(
+                source, ids=missing, with_vectors=False, with_payload=[FRAGMENT_KEY]
+            )
+            parents.update((record.id, _marker_or_none(record)) for record in found)
+        for marker in markers:
             if marker is None:
-                raise EmbeddingMigrationError("Malformed derived embedding fragment")
-            parent_id = marker["parent_id"]
-            parent_marker = parents.get(parent_id)
-            if parent_marker is None:
-                found = await client.retrieve(
-                    source,
-                    ids=[parent_id],
-                    with_vectors=False,
-                    with_payload=[FRAGMENT_KEY],
-                )
-                parent_marker = fragment_marker(found[0].payload or {}) if len(found) == 1 else None
-                if (
-                    parent_marker is None
-                    or parent_marker["index"] != 0
-                    or (parent_marker["parent_id"] != parent_id)
-                ):
-                    raise EmbeddingMigrationError("Orphaned derived embedding fragment")
-                parents[parent_id] = parent_marker
-                if len(parents) > 128:
-                    parents.popitem(last=False)
-            parents.move_to_end(parent_id)
-            if marker["source_hash"] != parent_marker["source_hash"] or (
-                marker["count"] != parent_marker["count"]
+                yield "Malformed derived embedding fragment"
+                continue
+            parent = parents.get(marker["parent_id"])
+            if parent is None or parent["index"] != 0 or parent["parent_id"] != marker["parent_id"]:
+                yield "Orphaned derived embedding fragment"
+            elif (marker["source_hash"], marker["count"]) != (
+                parent["source_hash"],
+                parent["count"],
             ):
-                raise EmbeddingMigrationError(
-                    "Derived embedding fragment has invalid parent lineage"
-                )
+                yield "Derived embedding fragment has invalid parent lineage"
         if offset is None:
             return
+        parents = {parent_id: parents.get(parent_id) for parent_id in wanted}
+
+
+def _marker_or_none(record: Any) -> dict[str, Any] | None:
+    try:
+        return fragment_marker(record.payload or {})
+    except ValueError:
+        return None
+
+
+async def _verify_fragment_orphans(client: Any, source: str) -> None:
+    async for fault in _fragment_faults(client, source):
+        raise EmbeddingMigrationError(fault)
 
 
 async def _verify_candidate_fragments(client: Any, target: str) -> None:
@@ -1095,7 +1153,7 @@ async def _verify_candidate_fragments(client: Any, target: str) -> None:
     while True:
         records, offset = await client.scroll(
             target,
-            limit=1,
+            limit=_PAGE_SOURCES,
             offset=offset,
             scroll_filter=Filter(
                 must_not=[
@@ -1243,13 +1301,7 @@ async def _copy_indexes(
     # changed declaration is not built from stale parameters and then rebuilt
     # on the next bind. Indexes only the source has are carried over as-is.
     indexes.update(payload_indexes)
-    for key, schema in indexes.items():
-        await client.create_payload_index(
-            collection_name=target,
-            field_name=key,
-            field_schema=schema,
-            wait=True,
-        )
+    await storage.ensure_payload_indexes(target, list(indexes.items()))
 
 
 async def current_embedding_binding(
@@ -1398,6 +1450,17 @@ async def _check_inline_migration(
             )
 
 
+async def _expected_identity(embedder: EmbeddingClient) -> EmbeddingIdentity:
+    """The identity to look for, without a probe if the dimension is configured.
+
+    Binding a ready generation confirms that dimension from its schema and
+    manifest, and the client checks every response against it.
+    """
+    if embedder.dim > 0:
+        return embedder.configured_identity()
+    return await embedder.resolve_identity()
+
+
 async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-closed binding decision
     storage: QdrantStorage,
     logical_name: str,
@@ -1433,6 +1496,9 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
     closed on its next operation. Construct a new client for an intentional
     configuration change. The discovery alias is never a vector I/O target.
 
+    A configured dimension is verified by the ready generation it binds to. Only
+    an automatic one, or building a generation, takes a request to the backend.
+
     With lock_held=False and no payload_indexes, a client whose binding
     current_embedding_binding() confirms, or an unbound client whose embedding
     space the active generation already holds, is bound without taking the
@@ -1449,7 +1515,7 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
             if reused := await current_embedding_binding(storage, logical_name, embedder):
                 return reused
             if binding_key not in bindings:
-                identity = await embedder.resolve_identity()
+                identity = await _expected_identity(embedder)
                 source = await active_embedding_collection(storage, logical_name)
                 if source is not None:
                     generation = CollectionGeneration(logical_name, source, identity, False)
@@ -1459,6 +1525,7 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
                         logger.debug("No compatible generation to bind", exc_info=True)
                     else:
                         if not _capabilities_need_upgrade(verified.identity, identity):
+                            embedder.adopt_identity(identity)
                             bindings[binding_key] = generation
                             return generation
         async with embedding_collection_lock(storage, logical_name):
@@ -1477,7 +1544,7 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
                 allow_rollback=allow_rollback,
             )
 
-    identity = await embedder.resolve_identity()
+    identity = await _expected_identity(embedder)
     source = await active_embedding_collection(storage, logical_name)
     bound = bindings.get(binding_key)
     if bound is not None:
@@ -1500,12 +1567,15 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
     if source and _is_ready(active, identity):
         generation = CollectionGeneration(logical_name, source, identity, False)
         verified = await _verify_generation(storage, generation)
+        embedder.adopt_identity(identity)
         await _persist_upgraded_capabilities(storage, source, verified, identity)
         if payload_indexes:
             await storage.ensure_payload_indexes(source, list(payload_indexes))
         bindings[binding_key] = generation
         return generation
 
+    # Only the backend can confirm the dimension of a generation still to be built.
+    identity = await embedder.resolve_identity()
     if active is not None and not allow_rollback:
         if identity.document_fingerprint in active.superseded:
             raise EmbeddingMigrationError(
@@ -1586,6 +1656,44 @@ async def _find_candidate(
     return best
 
 
+async def _survey_sources(
+    storage: QdrantStorage,
+    source: str,
+    identity: EmbeddingIdentity,
+    text_resolver: TextResolver,
+    counts: Counter[str],
+) -> None:
+    """Count what a migration would embed, and what would stop it from publishing."""
+    async for page in _source_pages(storage, source, with_vectors=["sparse"]):
+        client = await storage.get_client()
+        for record in page:
+            counts["total_sources"] += 1
+            payload = dict(record.payload or {})
+            try:
+                marker = fragment_marker(payload)
+                if marker is not None:
+                    await _verify_fragment_group(client, source, record.id, payload, marker)
+            except (EmbeddingMigrationError, ValueError):
+                _plan_logger.debug("Source %r has invalid lineage", record.id, exc_info=True)
+                counts["invalid_lineage_sources"] += 1
+            try:
+                item = stored_embedding_input(payload)
+                text = None if item else await _prepare_copy_payload(payload, text_resolver)
+            except Exception:
+                _plan_logger.debug("Source %r has no text", record.id, exc_info=True)
+                item = text = None
+            if item is not None:
+                counts["media_sources"] += 1
+                counts["dormant_media_sources"] += not _embeddable(identity, item)
+            elif text is None:
+                counts["missing_sources"] += 1
+            else:
+                counts["total_chars"] += len(text)
+                counts["missing_sparse_sources"] += sparse_indices(record) is None
+    async for _ in _fragment_faults(await storage.get_client(), source):
+        counts["orphaned_fragments"] += 1
+
+
 async def plan_embedding_migration(
     storage: QdrantStorage,
     logical_name: str,
@@ -1598,6 +1706,7 @@ async def plan_embedding_migration(
 
     ``preflight_check`` also asks the backend about its models and validates
     the embedding dimension; without it the dimension must be configured.
+    Problems that would make publishing fail are logged as warnings.
     """
     resolve = text_resolver or resolve_shared_embedding_text
     model_info = None
@@ -1615,49 +1724,31 @@ async def plan_embedding_migration(
         source is not None
         and await _has_revivable_media(await storage.get_client(), source, identity)
     )
-    total = chars = missing = media = dormant = 0
+    counts = Counter(total_sources=0, total_chars=0, missing_sources=0)
     if source and needs_migration:
-        client = await storage.get_client()
-        async for page in _source_pages(client, source, 8, with_vectors=False):
-            for record in page:
-                total += 1
-                payload = dict(record.payload or {})
-                try:
-                    item = stored_embedding_input(payload)
-                    text = None if item else await _prepare_copy_payload(payload, resolve)
-                except Exception:
-                    logger.debug("Source %r has no text", record.id, exc_info=True)
-                    item = text = None
-                if item is not None:
-                    media += 1
-                    dormant += not _embeddable(identity, item)
-                elif text is None:
-                    missing += 1
-                else:
-                    chars += len(text)
+        await _survey_sources(storage, source, identity, resolve, counts)
     elif source:
-        total = await _count_sources(await storage.get_client(), source)
+        counts["total_sources"] = await _count_sources(await storage.get_client(), source)
     candidate = (
         await _find_candidate(storage, logical_name, source, identity) if needs_migration else None
     )
-    return MigrationPlan(
+    plan = MigrationPlan(
         logical_name=logical_name,
         source_collection=source,
         source_identity=active.identity if active else None,
         target_identity=identity,
         needs_migration=needs_migration,
-        total_sources=total,
-        total_chars=chars,
-        missing_sources=missing,
         resumable_collection=candidate[0] if candidate else None,
         resumable_sources=candidate[1].copied_sources if candidate else 0,
         reverts_superseded=needs_migration
         and active is not None
         and identity.document_fingerprint in active.superseded,
         model_info=model_info,
-        media_sources=media,
-        dormant_media_sources=dormant,
+        **counts,
     )
+    for blocker in plan.blockers:
+        _plan_logger.warning("Migrating %s: %s", logical_name, blocker)
+    return plan
 
 
 @asynccontextmanager
@@ -1677,7 +1768,7 @@ async def _build_lock(storage: QdrantStorage, logical_name: str) -> AsyncIterato
         yield
 
 
-async def run_embedding_migration(
+async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cutover
     storage: QdrantStorage,
     logical_name: str,
     embedder: EmbeddingClient,
@@ -1689,16 +1780,18 @@ async def run_embedding_migration(
     payload_indexes: Sequence[tuple[str, PayloadIndexSchema]] | None = None,
     resume: bool = True,
     build_only: bool = False,
-    copy_batch_points: int = 8,
+    copy_batch_points: int | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> MigrationResult:
     """Migrate in two stages, so writers wait only for the second.
 
     The build copies the active collection into a candidate without the
     collection lock. An interrupted build keeps its candidate, and ``resume``
-    continues it. The catch-up then takes the lock, reconciles what changed
-    during the build and publishes. ``build_only`` stops before the catch-up;
-    a later call publishes.
+    continues it. The catch-up embeds what changed during the build, still
+    without the lock, then takes it to reconcile the last changes and publish.
+    ``build_only`` stops before the catch-up; a later call publishes.
+    ``copy_batch_points`` is the number of sources embedded together, by default
+    the embedder's batch size times its concurrency.
 
     This is an explicit request, so neither the inline migration policy nor
     the guard against superseded embedding spaces applies.
@@ -1730,6 +1823,11 @@ async def run_embedding_migration(
         total = await _count_sources(client, source)
         if found:
             generation = CollectionGeneration(logical_name, found[0], identity, True)
+            # Without points that lack a dense vector, their sources are embedded again.
+            bare = Filter(must_not=[HasVectorCondition(has_vector="dense"), _DORMANT])
+            records = storage.scroll_records(found[0], [bare], payload_fields=["type"])
+            incomplete: list[Any] = [record.id async for record in records]
+            await storage.delete_points(found[0], incomplete)
         else:
             generation = await _create_candidate(
                 storage,
@@ -1743,7 +1841,9 @@ async def run_embedding_migration(
             )
         target = generation.physical_name
 
-        async def copy(stage: Literal["build", "catch_up"]) -> _CopyStats:
+        async def copy(
+            stage: Literal["build", "catch_up"], *, reuse: bool = True, live: bool = True
+        ) -> _CopyStats:
             async def progress(stats: _CopyStats) -> None:
                 done = stats.embedded + stats.reused + stats.dormant
                 size = max(total, done)
@@ -1762,13 +1862,18 @@ async def run_embedding_migration(
                 child_payload=child_payload,
                 vectorize=vectorize,
                 copy_batch_points=copy_batch_points,
-                reuse=stage == "catch_up" or found is not None,
-                live=stage == "build",
+                reuse=reuse,
+                live=live,
                 on_window=progress,
             )
 
         try:
-            built = await copy("build")
+            async for fault in _fragment_faults(client, source):
+                logger.warning(
+                    "%s in %s; publishing fails if that is still so after the build", fault, source
+                )
+                break
+            built = await copy("build", reuse=found is not None)
             if build_only:
                 return MigrationResult(
                     logical_name,
@@ -1781,12 +1886,21 @@ async def run_embedding_migration(
                     reused_sources=built.reused,
                     dormant_sources=built.dormant,
                 )
+            # Writers wait for everything under the lock, so leave little to do there.
+            for _ in range(_MAX_CATCH_UP_PASSES):
+                changed = await copy("catch_up")
+                built.embedded += changed.embedded
+                built.dormant += changed.dormant
+                if not changed.embedded:
+                    break
+            await _copy_indexes(storage, source, target, payload_indexes or ())
             async with embedding_collection_lock(storage, logical_name):
                 if await active_embedding_collection(storage, logical_name) != source:
                     raise EmbeddingMigrationError(
                         f"Collection {source!r} was superseded during the build"
                     )
-                caught_up = await copy("catch_up")
+                caught_up = await copy("catch_up", live=False)
+                client = await storage.get_client()
                 deleted = await _delete_removed_sources(client, target, caught_up.source_ids)
                 metadata = await storage.get_metadata(source)
                 active = _parse_manifest(metadata)

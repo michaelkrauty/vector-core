@@ -621,7 +621,7 @@ class TestGlossaryStoreAtomicity:
 
     The store uses long-lived per-thread connections, so a write that
     raises mid-mutation leaves partial state pending in the implicit
-    transaction — and the next successful operation on the same
+    transaction, and the next successful operation on the same
     connection would commit it. Each test therefore performs a
     subsequent successful (committing) operation before asserting.
     """
@@ -707,7 +707,7 @@ class TestGlossaryStoreAtomicity:
         self, store
     ):
         """Duplicate aliases in create() raise TermExistsError before the
-        entry row is written — no dangling entry survives a later commit."""
+        entry row is written, so no dangling entry survives a later commit."""
         with pytest.raises(TermExistsError):
             store.create(
                 term="Foo",

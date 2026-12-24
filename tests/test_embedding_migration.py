@@ -147,7 +147,7 @@ async def test_failure_never_publishes_partial_generation_and_retry_is_clean(sto
     before = await records(storage, "corpus")
     client = embedder()
     client.embed_all.side_effect = [
-        [[1.0, 0.0, 0.0]] * 8,
+        [[1.0, 0.0, 0.0]] * (client.batch_size * client.concurrency),
         EmbeddingServiceError("offline"),
     ]
     with pytest.raises(EmbeddingMigrationError, match="offline"):
@@ -268,8 +268,8 @@ async def test_copy_indexes_preserves_custom_payload_schema(storage, monkeypatch
         raw,
         "get_collection",
         AsyncMock(
-            return_value=SimpleNamespace(
-                payload_schema={"content": schema},
+            side_effect=lambda name: SimpleNamespace(
+                payload_schema={"content": schema} if name == "source" else {},
             )
         ),
     )
@@ -292,11 +292,13 @@ async def test_copy_indexes_prefers_declared_schema_over_source(storage, monkeyp
         raw,
         "get_collection",
         AsyncMock(
-            return_value=SimpleNamespace(
+            side_effect=lambda name: SimpleNamespace(
                 payload_schema={
                     "content": PayloadIndexInfo(data_type="text", params=stale, points=2),
                     "source_only": PayloadIndexInfo(data_type="keyword", points=2),
-                },
+                }
+                if name == "source"
+                else {},
             )
         ),
     )
@@ -581,7 +583,7 @@ async def test_unresolved_identity_takes_the_lock_without_probing(storage, lock_
     lock_entries.clear()
     assert await ensure_embedding_collection(storage, "corpus", client, text) == generation
     assert lock_entries == ["corpus"]
-    client.resolve_identity.assert_awaited_once()
+    client.resolve_identity.assert_not_awaited()  # The configured dimension is confirmed.
 
 
 async def test_every_payload_index_request_takes_the_lock_and_reensures(

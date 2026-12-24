@@ -157,7 +157,9 @@ class GlossaryStore(ThreadSafeSQLiteStore):
         )
         entry_hash = _compute_entry_hash(entry)
 
-        try:
+        # The connection is long-lived; without a rollback, partial writes
+        # would linger and be committed by a later operation.
+        with conn:
             conn.execute(
                 """
                 INSERT INTO glossary_entries
@@ -187,13 +189,6 @@ class GlossaryStore(ThreadSafeSQLiteStore):
                     """,
                     (alias.lower(), str(entry_id), alias),
                 )
-
-            conn.commit()
-        except Exception:
-            # The connection is long-lived; without a rollback, partial
-            # writes would linger and be committed by a later operation.
-            conn.rollback()
-            raise
         return entry
 
     def read(self, entry_id: UUID) -> GlossaryEntry:
@@ -239,7 +234,7 @@ class GlossaryStore(ThreadSafeSQLiteStore):
             modified=datetime.fromisoformat(row[6]),
         )
 
-    def update(
+    def update(  # noqa: PLR0917
         self,
         entry_id: UUID,
         term: str | None = None,
@@ -330,7 +325,7 @@ class GlossaryStore(ThreadSafeSQLiteStore):
 
         params.append(str(entry_id))
 
-        try:
+        with conn:
             if new_aliases is not None:
                 # Replace aliases: delete existing, insert validated new ones
                 conn.execute(
@@ -350,13 +345,6 @@ class GlossaryStore(ThreadSafeSQLiteStore):
                 f"UPDATE glossary_entries SET {', '.join(updates)} WHERE id = ?",
                 params,
             )
-
-            conn.commit()
-        except Exception:
-            # The connection is long-lived; without a rollback, partial
-            # writes would linger and be committed by a later operation.
-            conn.rollback()
-            raise
         return entry
 
     def _ensure_aliases_insertable(self, aliases: list[str], entry_id: UUID) -> None:
@@ -408,11 +396,11 @@ class GlossaryStore(ThreadSafeSQLiteStore):
             True if deleted, False if not found
         """
         conn = self._get_conn()
-        cursor = conn.execute(
-            "DELETE FROM glossary_entries WHERE id = ?",
-            (str(entry_id),),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM glossary_entries WHERE id = ?",
+                (str(entry_id),),
+            )
         return cursor.rowcount > 0
 
     def lookup(self, term: str) -> GlossaryEntry | None:

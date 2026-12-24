@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from contextlib import closing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
 
 from qdrant_client.models import (
@@ -18,10 +17,13 @@ from qdrant_client.models import (
     MatchValue,
     PointStruct,
     Range,
+    Record,
     SparseVector,
 )
 
-from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.client import given
+from vector_core.embeddings.global_vocab import GlobalVocabulary, average_document_length
+from vector_core.embeddings.sparse import bm25_weight
 from vector_core.embeddings.tokenization import default_tokenize
 from vector_core.settings import settings
 from vector_core.storage.embedding_sources import stored_embedding_text
@@ -149,163 +151,15 @@ def fragment_text(payload: dict[str, Any]) -> str:
     return text
 
 
-def knowledge_child_payload(payload: dict[str, Any], span: EmbeddingSpan) -> dict[str, Any]:
-    child = {key: value for key, value in payload.items() if key in _CHILD_FIELDS}
-    if type(payload.get("char_start")) is int:
-        child["char_start"] = payload["char_start"] + span.start
-        child["char_end"] = payload["char_start"] + span.end
-    return child
-
-
-def _existing_global_vectorize(text: str) -> SparseVector:
-    """Read existing global indices without registrations or SQLite initialization."""
-    if GlobalVocabulary._instance is not None:
-        vector = GlobalVocabulary._instance.vectorize_document(text)
-        return SparseVector(indices=vector.indices, values=vector.values)
-    counts = Counter(default_tokenize(text))
-    if not counts:
-        return SparseVector(indices=[], values=[])
-    found: dict[str, int] = {}
-    path = (settings.cache_dir / "global_vocabulary.db").resolve()
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
-        tokens = list(counts)
-        for start in range(0, len(tokens), 900):
-            batch = tokens[start : start + 900]
-            placeholders = ",".join("?" for _ in batch)
-            found.update(
-                connection.execute(
-                    f"SELECT token, idx FROM vocabulary WHERE token IN ({placeholders})",  # noqa: S608
-                    batch,
-                )
-            )
-    pairs = sorted((index, 1 + math.log(counts[token])) for token, index in found.items())
-    return SparseVector(indices=[index for index, _ in pairs], values=[value for _, value in pairs])
-
-
-async def fragment_point(  # noqa: PLR0912 - exact source preservation and adapter validation
-    embedder: EmbeddingClient,
-    *,
-    point_id: int | str,
-    payload: dict[str, Any],
-    sparse: Any,
-    text: str | None = None,
-    child_payload: ChildPayload | None = None,
-    vectorize: Vectorize | None = None,
-) -> list[PointStruct]:
-    """Expand one source while retaining its original ID, raw fields and sparse vector."""
-    canonical = dict(payload)
-    retained = stored_embedding_text(canonical)
-    if text is None:
-        text = retained
-    elif retained is not None and retained != text:
-        raise ValueError("Explicit embedding input differs from retained source")
-    if not isinstance(text, str) or not text:
-        raise ValueError("Source point has no usable embedding text")
-    if retained is None:
-        if canonical.get("content") == text:
-            canonical["embedding_text_field"] = "content"
-        else:
-            canonical["embedding_text"] = text
-    spans = embedder.split_text(text, role="document")
-    cursor = 0
-    for span in spans:
-        if (
-            span.start != cursor
-            or span.end <= span.start
-            or span.text != text[span.start : span.end]
-        ):
-            raise ValueError("Embedding spans do not partition exact source")
-        cursor = span.end
-    if cursor != len(text):
-        raise ValueError("Embedding spans leave source uncovered")
-    embeddings = await embedder.embed_all([span.text for span in spans], role="document")
-    digest = source_hash(text)
-    adapter = child_payload or knowledge_child_payload
-    vectorizer = vectorize or _existing_global_vectorize
-    points = []
-    for index, (span, dense) in enumerate(zip(spans, embeddings, strict=True)):
-        if index:
-            projected = dict(adapter(payload, span))
-            # Never inherit an authoritative whole-source reference from a child adapter.
-            for key in ("embedding_text", "embedding_text_field", "content", "body", "raw"):
-                projected.pop(key, None)
-            reference = payload.get("embedding_text_field")
-            if isinstance(reference, str):
-                projected.pop(reference, None)
-            projected["content"] = span.text
-            projected["embedding_text_field"] = "content"
-            child_sparse = _qdrant_sparse(vectorizer(span.text))
-        else:
-            projected = canonical
-            child_sparse = _qdrant_sparse(sparse)
-        projected[FRAGMENT_KEY] = {
-            "schema": 1,
-            "parent_id": point_id,
-            "source_hash": digest,
-            "start": span.start,
-            "end": span.end,
-            "index": index,
-            "count": len(spans),
-        }
-        points.append(
-            PointStruct(
-                id=point_id
-                if index == 0
-                else fragment_id(point_id, digest, span.start, span.end, index),
-                payload=projected,
-                vector={"dense": dense, "sparse": child_sparse},
-            )
-        )
-    return points
-
-
-async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any destructive write
-    storage: QdrantStorage,
-    collection: str,
-    points: list[PointStruct],
-    *,
-    on_commit: Callable[[], object] | None = None,
-) -> None:
-    """Replace a group under the caller's lock, compensating failed writes or cleanup.
-
-    Concurrent readers may observe intermediate requests. A failed rollback
-    raises a recovery error retaining the prior group in a durable local journal.
-    ``on_commit`` is passed to ``replace_fragment_group``: it runs once the new
-    group is stored, so a caller can tell a late cancellation from a lost write.
-    """
-
-    if not points:
-        raise ValueError("Cannot upsert an empty fragment group")
+def check_fragment_group(points: Sequence[PointStruct | Record]) -> None:
+    """Raise ValueError unless the points are one source and, in order, all of its fragments."""
     marker = fragment_marker(points[0].payload or {})
-    if marker is None and len(points) == 1:
-        payload = dict(points[0].payload or {})
-        raw = stored_embedding_text(payload)
-        if raw is None:
-            raw = payload.get("content")
-            if isinstance(raw, str) and raw:
-                payload["embedding_text_field"] = "content"
-        if not isinstance(raw, str) or not raw:
-            raise ValueError("Singleton source has no retained embedding input")
-        parent_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
-        payload[FRAGMENT_KEY] = {
-            "schema": 1,
-            "parent_id": parent_id,
-            "source_hash": source_hash(raw),
-            "start": 0,
-            "end": len(raw),
-            "index": 0,
-            "count": 1,
-        }
-        points = [points[0].model_copy(update={"payload": payload})]
-        marker = payload[FRAGMENT_KEY]
-    canonical_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
-    if marker is None or marker["index"] != 0 or marker["parent_id"] != canonical_id:
+    parent_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
+    if marker is None or marker["index"] != 0 or marker["parent_id"] != parent_id:
         raise ValueError("Fragment group has no canonical source")
     if marker["count"] != len(points):
         raise ValueError("Incomplete fragment group")
-    parent_id = marker["parent_id"]
-    keep_ids = {point.id for point in points}
-    if len(keep_ids) != len(points):
+    if len({point.id for point in points}) != len(points):
         raise ValueError("Fragment IDs collide within source group")
     raw = stored_embedding_text(points[0].payload or {})
     if raw is None or source_hash(raw) != marker["source_hash"]:
@@ -337,30 +191,203 @@ async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any
         cursor = current["end"]
     if cursor != len(raw):
         raise ValueError("Incomplete fragment group source coverage")
+
+
+def knowledge_child_payload(payload: dict[str, Any], span: EmbeddingSpan) -> dict[str, Any]:
+    child = {key: value for key, value in payload.items() if key in _CHILD_FIELDS}
+    if type(payload.get("char_start")) is int:
+        child["char_start"] = payload["char_start"] + span.start
+        child["char_end"] = payload["char_start"] + span.end
+    return child
+
+
+def fragment_child_payload(
+    payload: dict[str, Any], span: EmbeddingSpan, adapter: ChildPayload = knowledge_child_payload
+) -> dict[str, Any]:
+    """The payload of a derived fragment, except its marker, for the payload of its source."""
+    child = dict(adapter(payload, span))
+    # Never inherit an authoritative whole-source reference from a child adapter.
+    for key in ("embedding_text", "embedding_text_field", "content", "body", "raw"):
+        child.pop(key, None)
+    reference = payload.get("embedding_text_field")
+    if isinstance(reference, str):
+        child.pop(reference, None)
+    return {**child, "content": span.text, "embedding_text_field": "content"}
+
+
+def _existing_global_vectorize(text: str) -> SparseVector:
+    """Read existing global indices without registrations or SQLite initialization."""
+    if GlobalVocabulary._instance is not None:
+        vector = GlobalVocabulary._instance.vectorize_document(text)
+        return SparseVector(indices=vector.indices, values=vector.values)
+    counts = Counter(default_tokenize(text))
+    if not counts:
+        return SparseVector(indices=[], values=[])
+    found: dict[str, int] = {}
+    path = (settings.cache_dir / "global_vocabulary.db").resolve()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as connection:
+        average = average_document_length(connection)
+        tokens = list(counts)
+        for start in range(0, len(tokens), 900):
+            batch = tokens[start : start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            found.update(
+                connection.execute(
+                    f"SELECT token, idx FROM vocabulary WHERE token IN ({placeholders})",  # noqa: S608
+                    batch,
+                )
+            )
+    pairs = sorted(
+        (
+            index,
+            bm25_weight(counts[token], len(counts), average, settings.bm25_k1, settings.bm25_b),
+        )
+        for token, index in found.items()
+    )
+    return SparseVector(indices=[index for index, _ in pairs], values=[value for _, value in pairs])
+
+
+async def fragment_point(  # noqa: PLR0912 - exact source preservation and adapter validation
+    embedder: EmbeddingClient,
+    *,
+    point_id: int | str,
+    payload: dict[str, Any],
+    sparse: Any,
+    text: str | None = None,
+    child_payload: ChildPayload | None = None,
+    vectorize: Vectorize | None = None,
+    retry_timeout: float | None = None,
+) -> list[PointStruct]:
+    """Expand one source while retaining its original ID, raw fields and sparse vector.
+
+    ``retry_timeout`` replaces the embedder's retry budget (see embed_batch()).
+    """
+    canonical = dict(payload)
+    retained = stored_embedding_text(canonical)
+    if text is None:
+        text = retained
+    elif retained is not None and retained != text:
+        raise ValueError("Explicit embedding input differs from retained source")
+    if not isinstance(text, str) or not text:
+        raise ValueError("Source point has no usable embedding text")
+    if retained is None:
+        if canonical.get("content") == text:
+            canonical["embedding_text_field"] = "content"
+        else:
+            canonical["embedding_text"] = text
+    spans = embedder.split_text(text, role="document")
+    cursor = 0
+    for span in spans:
+        if (
+            span.start != cursor
+            or span.end <= span.start
+            or span.text != text[span.start : span.end]
+        ):
+            raise ValueError("Embedding spans do not partition exact source")
+        cursor = span.end
+    if cursor != len(text):
+        raise ValueError("Embedding spans leave source uncovered")
+    embeddings = await embedder.embed_all(
+        [span.text for span in spans], role="document", **given(retry_timeout=retry_timeout)
+    )
+    digest = source_hash(text)
+    adapter = child_payload or knowledge_child_payload
+    vectorizer = vectorize or _existing_global_vectorize
+    points = []
+    for index, (span, dense) in enumerate(zip(spans, embeddings, strict=True)):
+        if index:
+            projected = fragment_child_payload(payload, span, adapter)
+            child_sparse = _qdrant_sparse(vectorizer(span.text))
+        else:
+            projected = canonical
+            child_sparse = _qdrant_sparse(sparse)
+        projected[FRAGMENT_KEY] = {
+            "schema": 1,
+            "parent_id": point_id,
+            "source_hash": digest,
+            "start": span.start,
+            "end": span.end,
+            "index": index,
+            "count": len(spans),
+        }
+        points.append(
+            PointStruct(
+                id=point_id
+                if index == 0
+                else fragment_id(point_id, digest, span.start, span.end, index),
+                payload=projected,
+                vector={"dense": dense, "sparse": child_sparse},
+            )
+        )
+    return points
+
+
+async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any destructive write
+    storage: QdrantStorage,
+    collection: str,
+    points: list[PointStruct],
+    *,
+    replace: Collection[int | str] = (),
+    on_commit: Callable[[], object] | None = None,
+) -> None:
+    """Replace a group under the caller's lock, compensating failed writes or cleanup.
+
+    Concurrent readers may observe intermediate requests. A failed rollback
+    raises a recovery error retaining the prior group in a durable local journal.
+    ``replace`` names stored points of the prior group whose markers may be too
+    damaged to tell so.
+    ``on_commit`` is passed to ``replace_fragment_group``: it runs once the new
+    group is stored, so a caller can tell a late cancellation from a lost write.
+    """
+
+    if not points:
+        raise ValueError("Cannot upsert an empty fragment group")
+    marker = fragment_marker(points[0].payload or {})
+    if marker is None and len(points) == 1:
+        payload = dict(points[0].payload or {})
+        raw = stored_embedding_text(payload)
+        if raw is None:
+            raw = payload.get("content")
+            if isinstance(raw, str) and raw:
+                payload["embedding_text_field"] = "content"
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("Singleton source has no retained embedding input")
+        parent_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
+        payload[FRAGMENT_KEY] = {
+            "schema": 1,
+            "parent_id": parent_id,
+            "source_hash": source_hash(raw),
+            "start": 0,
+            "end": len(raw),
+            "index": 0,
+            "count": 1,
+        }
+        points = [points[0].model_copy(update={"payload": payload})]
+    check_fragment_group(points)
+    parent_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
     client = await storage.get_client()
     previous: dict[Any, PointStruct] = {}
     # UUID namespaces make collisions unlikely, not impossible; reject canonical
     # source IDs before a write can overwrite unrelated user data.
-    for start in range(0, len(points), 128):
+    ids = list(dict.fromkeys([*(cast(int | str, point.id) for point in points), *replace]))
+    for start in range(0, len(ids), 128):
         existing = await client.retrieve(
-            collection,
-            ids=[point.id for point in points[start : start + 128]],
-            with_payload=True,
-            with_vectors=True,
+            collection, ids=ids[start : start + 128], with_payload=True, with_vectors=True
         )
         for record in existing:
-            existing_marker = fragment_marker(record.payload or {})
-            if record.id == parent_id:
-                if existing_marker is not None and (
-                    existing_marker["index"] != 0 or existing_marker["parent_id"] != parent_id
+            if record.id not in replace:
+                existing_marker = fragment_marker(record.payload or {})
+                if record.id == parent_id:
+                    if existing_marker is not None and (
+                        existing_marker["index"] != 0 or existing_marker["parent_id"] != parent_id
+                    ):
+                        raise ValueError("Canonical source ID collides with derived fragment")
+                elif (
+                    existing_marker is None
+                    or existing_marker["index"] == 0
+                    or (existing_marker["parent_id"] != parent_id)
                 ):
-                    raise ValueError("Canonical source ID collides with derived fragment")
-            elif (
-                existing_marker is None
-                or existing_marker["index"] == 0
-                or (existing_marker["parent_id"] != parent_id)
-            ):
-                raise ValueError("Derived fragment ID collides with an existing source")
+                    raise ValueError("Derived fragment ID collides with an existing source")
             previous[record.id] = PointStruct.model_validate(
                 {
                     "id": record.id,

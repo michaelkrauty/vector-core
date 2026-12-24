@@ -3,6 +3,7 @@
 import hashlib
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from vector_core.embeddings.sparse import SparseVector
@@ -20,7 +21,6 @@ def generate_uuid_point_id(key: str) -> str:
 # Check if Qdrant is available
 def qdrant_available() -> bool:
     """Check if Qdrant is running."""
-    import httpx
     try:
         response = httpx.get("http://localhost:6333/collections", timeout=2.0)
         return response.status_code == 200

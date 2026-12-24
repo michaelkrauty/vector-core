@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 _POLL_INTERVAL = 0.05
+# Someone waits for a query, and few queries wait at a time.
+_INTERACTIVE_POLL_INTERVAL = 0.005
 _CLAIM_RETRY_INTERVAL = 0.001
 _INTERACTIVE_LOCK = "interactive.lock"
 
@@ -201,8 +203,10 @@ class GlobalRequestLimiter:
                 # An unregistered query retries almost at once: a document scan
                 # holds the gate only briefly, and the query has no priority
                 # until its claim succeeds.
-                unclaimed = interactive and claim_fd is None
-                await asyncio.sleep(_CLAIM_RETRY_INTERVAL if unclaimed else _POLL_INTERVAL)
+                interval = _INTERACTIVE_POLL_INTERVAL if interactive else _POLL_INTERVAL
+                if interactive and claim_fd is None:
+                    interval = _CLAIM_RETRY_INTERVAL
+                await asyncio.sleep(interval)
                 if os.getpid() != owner_pid:
                     # Resumed in a child forked from this event loop: the
                     # at-fork hook closed the inherited claim, so forget its

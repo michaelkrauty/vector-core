@@ -2,9 +2,10 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
-from .discovery import DiscoveredFile, FileDiscovery
+from .discovery import DiscoveredFile, FileDiscovery, get_file_hash
 
 
 @dataclass
@@ -119,24 +120,33 @@ class ChangeDetector:
         # Find deleted files
         deleted = [path for path in indexed_metadata if path not in seen_paths]
 
-        # If no potential changes, return early without reading any files
-        if not new_paths and not potentially_modified:
-            return ChangeSet(added=[], modified=[], deleted=deleted)
-
-        # Phase 2: Full scan only for new/potentially modified files
+        # Phase 2: Read only the new and potentially modified files
         added: list[DiscoveredFile] = []
         modified: list[DiscoveredFile] = []
 
-        for discovered in self.discovery.discover(root, include_content=True):
-            rel_path = discovered.relative_path
-
+        for rel_path in current_stats:
+            if rel_path not in new_paths and rel_path not in potentially_modified:
+                continue
+            discovered = self._read(root / rel_path, rel_path)
+            if discovered is None:
+                continue
             if rel_path in new_paths:
                 added.append(discovered)
-            elif rel_path in potentially_modified:
-                # Verify with hash comparison
-                indexed_hash = indexed_metadata[rel_path].get("content_hash", "")
-                if discovered.content_hash != indexed_hash:
-                    modified.append(discovered)
-                # else: mtime changed but content same (e.g., touch)
+            elif discovered.content_hash != indexed_metadata[rel_path].get("content_hash", ""):
+                modified.append(discovered)
+            # else: mtime changed but content same (e.g., touch)
 
         return ChangeSet(added=added, modified=modified, deleted=deleted)
+
+    def _read(self, path: Path, rel_path: str) -> DiscoveredFile | None:
+        """Hash a file that the scan found, or None if a full discovery would skip it by now."""
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        if not S_ISREG(info.st_mode) or not 0 < info.st_size <= self.discovery.max_size_bytes:
+            return None
+        content_hash = get_file_hash(path)
+        if content_hash is None:
+            return None
+        return DiscoveredFile(path, rel_path, info.st_size, info.st_mtime, content_hash)

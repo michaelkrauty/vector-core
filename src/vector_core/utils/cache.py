@@ -49,7 +49,7 @@ class CacheConfig:
 class CacheStats:
     """Cache statistics for monitoring."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.hits = 0
         self.misses = 0
         self.expirations = 0
@@ -161,6 +161,8 @@ class TTLCache(Generic[V]):
             value: Value to cache
         """
         with self._lock:
+            # Overwriting frees the key's own slot and makes it the most recent.
+            self._data.pop(key, None)
             if len(self._data) >= self._config.max_size:
                 self._evict_oldest()
             self._data[key] = (value, time.time())

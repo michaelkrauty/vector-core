@@ -423,7 +423,7 @@ async def test_failed_first_publication_keeps_legacy_collection_usable(storage, 
 
 async def test_copy_embeds_in_windows(storage):
     await seed(storage, 20)
-    client = embedder()
+    client = embedder(batch_size=4, concurrency=2)
     generation = await ensure_embedding_collection(storage, "corpus", client, text)
     assert [len(call.args[0]) for call in client.embed_all.await_args_list] == [8, 8, 4]
     assert await contents(storage, generation.physical_name) == await contents(storage, "corpus")

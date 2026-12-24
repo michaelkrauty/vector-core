@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 from vector_core.indexing.change_detect import ChangeDetector, ChangeSet
-from vector_core.indexing.discovery import DiscoveredFile, FileDiscovery
+from vector_core.indexing.discovery import DiscoveredFile, FileDiscovery, hash_content
 
 
 class TestChangeSet:
@@ -122,7 +122,6 @@ class TestDetectChanges:
         file_path.write_text("content")
 
         # Get the actual hash
-        from vector_core.indexing.discovery import hash_content
         actual_hash = hash_content("content")
 
         detector = ChangeDetector()
@@ -153,7 +152,6 @@ class TestDetectChangesFast:
         file_path.write_text("content")
         stat = file_path.stat()
 
-        from vector_core.indexing.discovery import hash_content
         actual_hash = hash_content("content")
 
         detector = ChangeDetector()
@@ -176,7 +174,6 @@ class TestDetectChangesFast:
         file_path.write_text("content")
         stat = file_path.stat()
 
-        from vector_core.indexing.discovery import hash_content
         actual_hash = hash_content("content")
 
         detector = ChangeDetector()
@@ -235,7 +232,6 @@ class TestDetectChangesFast:
         file_path.write_text("content")
         stat = file_path.stat()
 
-        from vector_core.indexing.discovery import hash_content
         actual_hash = hash_content("content")
 
         detector = ChangeDetector()
@@ -258,7 +254,6 @@ class TestDetectChangesFast:
         file_path = tmp_path / "touched.py"
         file_path.write_text("content")
 
-        from vector_core.indexing.discovery import hash_content
         actual_hash = hash_content("content")
 
         detector = ChangeDetector()
@@ -286,8 +281,6 @@ class TestChangeDetectorIntegration:
         (tmp_path / "unchanged.py").write_text("unchanged")
         (tmp_path / "modified.py").write_text("modified new")
         (tmp_path / "new.py").write_text("brand new")
-
-        from vector_core.indexing.discovery import hash_content
 
         detector = ChangeDetector()
         changes = detector.detect_changes(
@@ -332,39 +325,23 @@ class TestDetectChangesFastEdgeCases:
         - sizes match
         This triggers line 117's elif branch for legacy data.
         """
-        from unittest.mock import MagicMock
-
-        from vector_core.indexing.discovery import DiscoveredFile
-
         content = "legacy content"
-        file_size = len(content)
-
+        (tmp_path / "legacy.py").write_text(content)
         indexed_metadata = {
             "legacy.py": {
                 "content_hash": "different_hash",  # Different from actual
                 "mtime": 0.0,  # Legacy data
-                "size": file_size,  # Same size
+                "size": len(content),  # Same size
             }
         }
-
-        from vector_core.indexing.change_detect import ChangeDetector
         detector = ChangeDetector()
 
         # Mock scan_metadata to return mtime=0, matching the indexed mtime
         def mock_scan_metadata(root):
-            yield ("legacy.py", 0.0, file_size)  # mtime=0, size matches
+            yield ("legacy.py", 0.0, len(content))
 
-        # Mock discover to return file with different hash
-        mock_discovered = MagicMock(spec=DiscoveredFile)
-        mock_discovered.relative_path = "legacy.py"
-        mock_discovered.content_hash = "actual_hash_different"
-
-        def mock_discover(root, include_content=False):
-            yield mock_discovered
-
-        with patch.object(detector.discovery, 'scan_metadata', mock_scan_metadata):
-            with patch.object(detector.discovery, 'discover', mock_discover):
-                changes = detector.detect_changes_fast(tmp_path, indexed_metadata=indexed_metadata)
+        with patch.object(detector.discovery, "scan_metadata", mock_scan_metadata):
+            changes = detector.detect_changes_fast(tmp_path, indexed_metadata=indexed_metadata)
 
         # Should detect as modified due to hash difference
         assert len(changes.modified) == 1

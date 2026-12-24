@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 import pytest
+from qdrant_client.models import FieldCondition, MatchValue
 
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage.qdrant import (
@@ -192,7 +193,6 @@ class TestPointOperations:
         self, qdrant_storage, test_collection, sample_dense_vector, sample_sparse_vector
     ):
         """Scroll with filter conditions."""
-        from qdrant_client.models import FieldCondition, MatchValue
 
         # Insert mixed types
         for i, ptype in enumerate(["a", "b", "a", "b", "a"]):
@@ -352,7 +352,6 @@ class TestQueryOperations:
         self, qdrant_storage, test_collection, sample_dense_vector, sample_sparse_vector
     ):
         """Query with filter conditions."""
-        from qdrant_client.models import FieldCondition, MatchValue
 
         # Insert points with different types
         for i, ptype in enumerate(["include", "exclude"]):

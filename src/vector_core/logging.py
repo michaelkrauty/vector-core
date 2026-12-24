@@ -23,10 +23,10 @@ import contextvars
 import logging
 import time
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, Callable, ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 # Context variable for correlation ID (async/thread safe)
 _correlation_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -63,8 +63,8 @@ class CorrelationLogAdapter(logging.LoggerAdapter):
     """Logger adapter that prepends correlation ID to all messages."""
 
     def process(
-        self, msg: str, kwargs: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]]:
+        self, msg: str, kwargs: MutableMapping[str, Any]
+    ) -> tuple[str, MutableMapping[str, Any]]:
         """Add correlation ID prefix to log message."""
         cid = get_correlation_id()
         if cid:
@@ -89,7 +89,7 @@ def operation_timer(
     logger: logging.Logger | CorrelationLogAdapter,
     operation: str,
     level: int = logging.DEBUG,
-):
+) -> Iterator[None]:
     """Context manager for timing operations.
 
     Logs operation duration at the specified level (default DEBUG).

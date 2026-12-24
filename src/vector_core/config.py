@@ -1,6 +1,7 @@
 """Named embedding profiles shared by every server through one TOML file."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ _PROFILE_KEYS = (
     "concurrency",
     "global_concurrency",
     "timeout",
+    "document_retry_timeout_seconds",
+    "query_retry_timeout_seconds",
     "profile",
     "query_instruction",
     "query_prefix",
@@ -93,6 +96,14 @@ def normalize_modalities(value: object) -> tuple[str, ...]:
             f"Embedding modalities must include 'text' and be among {sorted(MODALITIES)}"
         )
     return modalities
+
+
+def finite_number(name: str, value: float, *, maximum: float = math.inf) -> float:
+    """Return ``value`` if it is from 0 to ``maximum``, and neither nan nor infinite."""
+    if not (math.isfinite(value) and 0 <= value <= maximum):
+        allowed = "non-negative" if maximum == math.inf else f"between 0 and {maximum:g}"
+        raise ValueError(f"{name} must be a finite number and {allowed}, got {value}")
+    return value
 
 
 def load_embedding_config(path: Path | None = None) -> EmbeddingProfileConfig | None:
@@ -191,6 +202,14 @@ def set_active_profile(
     return path
 
 
+def describe_validation_error(error: ValidationError) -> str:
+    """Name each invalid field without quoting its value, which may be a secret."""
+    items = error.errors(include_input=False, include_context=False, include_url=False)
+    return "; ".join(
+        f"{'.'.join(map(str, item['loc'])) or 'settings'}: {item['msg']}" for item in items
+    )
+
+
 def _validate_profile_settings(
     kwargs: Mapping[str, Any], path: Path, name: str
 ) -> None:
@@ -201,8 +220,9 @@ def _validate_profile_settings(
         VectorCoreSettings.model_validate(dict(kwargs))
     except ValidationError as error:
         raise ValueError(
-            f"Invalid embedding config {path}: profile {name!r}: {error}"
-        ) from error
+            f"Invalid embedding config {path}: profile {name!r}: "
+            f"{describe_validation_error(error)}"
+        ) from None
 
 
 def clear_server_override(service_name: str, *, path: Path | None = None) -> Path:

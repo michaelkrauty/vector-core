@@ -3,15 +3,13 @@
 Tests exception classes, specific error conditions, and recovery scenarios.
 """
 
-import sqlite3
-import tempfile
 import threading
-from pathlib import Path
-from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
+from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.errors import (
     CollectionError,
     DatabaseConnectionError,
@@ -19,15 +17,19 @@ from vector_core.errors import (
     DatabaseIntegrityError,
     DatabaseLockError,
     ErrorCategory,
+    ErrorCode,
     ErrorCollector,
     ErrorSeverity,
     PointOperationError,
     StorageError,
     error_response,
-    ErrorCode,
     is_error_response,
 )
-
+from vector_core.facts.database import FactStore
+from vector_core.facts.models import DuplicateFactError, FactNotFoundError
+from vector_core.glossary.models import GlossaryNotFoundError, TermExistsError
+from vector_core.glossary.store import GlossaryStore
+from vector_core.settings import VectorCoreSettings, settings
 
 # =============================================================================
 # Exception Class Tests
@@ -330,7 +332,6 @@ class TestGlobalVocabularyErrors:
 
     def test_cache_refresh_uses_configurable_ttl(self, tmp_path):
         """GlobalVocabulary uses configurable cache TTL."""
-        from vector_core.embeddings.global_vocab import GlobalVocabulary
 
         vocab = GlobalVocabulary(db_path=tmp_path / "test.db", cache_ttl=0.1)
         assert vocab._cache_ttl == 0.1
@@ -338,8 +339,6 @@ class TestGlobalVocabularyErrors:
 
     def test_cache_refresh_default_from_settings(self, tmp_path):
         """GlobalVocabulary uses settings default when not specified."""
-        from vector_core.embeddings.global_vocab import GlobalVocabulary
-        from vector_core.settings import settings
 
         vocab = GlobalVocabulary(db_path=tmp_path / "test.db")
         assert vocab._cache_ttl == settings.global_vocab_cache_ttl
@@ -347,7 +346,6 @@ class TestGlobalVocabularyErrors:
 
     def test_database_created_on_init(self, tmp_path):
         """GlobalVocabulary creates database file on initialization."""
-        from vector_core.embeddings.global_vocab import GlobalVocabulary
 
         db_path = tmp_path / "vocab.db"
         vocab = GlobalVocabulary(db_path=db_path)
@@ -357,7 +355,6 @@ class TestGlobalVocabularyErrors:
 
     def test_register_codebase_updates_vocab(self, tmp_path):
         """register_codebase updates vocabulary with tokens."""
-        from vector_core.embeddings.global_vocab import GlobalVocabulary
 
         vocab = GlobalVocabulary(db_path=tmp_path / "test.db")
 
@@ -383,7 +380,6 @@ class TestFactStoreErrors:
     @pytest.fixture
     def fact_store(self, tmp_path):
         """Create a FactStore for testing."""
-        from vector_core.facts.database import FactStore
 
         store = FactStore(db_path=tmp_path / "test_facts.db")
         yield store
@@ -391,7 +387,6 @@ class TestFactStoreErrors:
 
     def test_create_duplicate_raises_error(self, fact_store):
         """Creating duplicate fact raises DuplicateFactError."""
-        from vector_core.facts.models import DuplicateFactError
 
         # Create first fact
         fact_store.create(
@@ -410,7 +405,6 @@ class TestFactStoreErrors:
 
     def test_read_nonexistent_raises_error(self, fact_store):
         """Reading nonexistent fact raises FactNotFoundError."""
-        from vector_core.facts.models import FactNotFoundError
 
         with pytest.raises(FactNotFoundError):
             fact_store.read(uuid4())
@@ -432,7 +426,6 @@ class TestGlossaryStoreErrors:
     @pytest.fixture
     def glossary_store(self, tmp_path):
         """Create a GlossaryStore for testing."""
-        from vector_core.glossary.store import GlossaryStore
 
         store = GlossaryStore(db_path=tmp_path / "test_glossary.db")
         yield store
@@ -440,7 +433,6 @@ class TestGlossaryStoreErrors:
 
     def test_create_duplicate_term_raises_error(self, glossary_store):
         """Creating duplicate term raises TermExistsError."""
-        from vector_core.glossary.models import TermExistsError
 
         glossary_store.create(
             term="API",
@@ -459,7 +451,6 @@ class TestGlossaryStoreErrors:
 
     def test_read_nonexistent_raises_error(self, glossary_store):
         """Reading nonexistent entry raises GlossaryNotFoundError."""
-        from vector_core.glossary.models import GlossaryNotFoundError
 
         with pytest.raises(GlossaryNotFoundError):
             glossary_store.read(uuid4())
@@ -480,7 +471,6 @@ class TestConcurrentErrors:
 
     def test_concurrent_glossary_access(self, tmp_path):
         """GlossaryStore handles concurrent access safely."""
-        from vector_core.glossary.store import GlossaryStore
 
         db_path = tmp_path / "concurrent.db"
         errors = []
@@ -527,7 +517,6 @@ class TestConcurrentErrors:
 
     def test_concurrent_fact_access(self, tmp_path):
         """FactStore handles concurrent access safely."""
-        from vector_core.facts.database import FactStore
 
         db_path = tmp_path / "concurrent_facts.db"
 
@@ -574,7 +563,6 @@ class TestSettingsValidation:
 
     def test_global_vocab_cache_ttl_zero_allowed(self):
         """Zero cache TTL is allowed (disables caching)."""
-        from vector_core.settings import VectorCoreSettings
 
         # Should not raise
         settings = VectorCoreSettings(global_vocab_cache_ttl=0.0)
@@ -582,16 +570,12 @@ class TestSettingsValidation:
 
     def test_global_vocab_cache_ttl_negative_rejected(self):
         """Negative cache TTL is rejected."""
-        from pydantic import ValidationError
-        from vector_core.settings import VectorCoreSettings
 
         with pytest.raises(ValidationError):
             VectorCoreSettings(global_vocab_cache_ttl=-1.0)
 
     def test_content_hash_display_length_positive(self):
         """Content hash display length must be positive."""
-        from pydantic import ValidationError
-        from vector_core.settings import VectorCoreSettings
 
         with pytest.raises(ValidationError):
             VectorCoreSettings(content_hash_display_length=0)

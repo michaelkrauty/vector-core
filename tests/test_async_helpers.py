@@ -1,8 +1,6 @@
 """Tests for async helper utilities."""
 
 import asyncio
-import threading
-import time
 
 import pytest
 

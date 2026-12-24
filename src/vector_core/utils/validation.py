@@ -1,10 +1,9 @@
 """Validation utilities for MCP tool parameters."""
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from uuid import UUID
 
-if TYPE_CHECKING:
-    from ..errors import ErrorCode
+from vector_core.errors import ErrorCode, error_response
 
 # Default bounds for limit validation
 DEFAULT_MIN_LIMIT = 1
@@ -59,7 +58,6 @@ def validate_uuid_string(uuid_str: str) -> bool:
     Returns:
         True if valid UUID format, False otherwise
     """
-    from uuid import UUID
 
     try:
         UUID(uuid_str)
@@ -68,7 +66,7 @@ def validate_uuid_string(uuid_str: str) -> bool:
         return False
 
 
-def parse_uuid_or_none(uuid_str: str) -> "UUID | None":
+def parse_uuid_or_none(uuid_str: str) -> UUID | None:
     """
     Parse a UUID string, returning None if invalid.
 
@@ -80,7 +78,6 @@ def parse_uuid_or_none(uuid_str: str) -> "UUID | None":
     Returns:
         UUID if valid, None otherwise
     """
-    from uuid import UUID
 
     try:
         return UUID(uuid_str)
@@ -103,13 +100,12 @@ def validate_directory_path(path: str) -> Path | dict:
         dict: An error_response dict if invalid (check with is_error_response())
 
     Example:
-        >>> result = validate_directory_path("/home/user/project")
+        >>> result = validate_directory_path("/workspace/project")
         >>> if isinstance(result, dict):  # It's an error
         ...     return result
         >>> # result is now a valid Path
         >>> abs_path = str(result)
     """
-    from ..errors import ErrorCode, error_response
 
     resolved = Path(path).resolve()
     if not resolved.exists():
@@ -134,12 +130,11 @@ def validate_file_path(path: str) -> Path | dict:
         dict: An error_response dict if invalid (check with is_error_response())
 
     Example:
-        >>> result = validate_file_path("/home/user/file.txt")
+        >>> result = validate_file_path("/data/docs/file.txt")
         >>> if isinstance(result, dict):  # It's an error
         ...     return result
         >>> # result is now a valid Path to a file
     """
-    from ..errors import ErrorCode, error_response
 
     resolved = Path(path).resolve()
     if not resolved.exists():

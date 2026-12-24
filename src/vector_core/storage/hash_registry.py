@@ -91,15 +91,15 @@ class HashRegistry(ThreadSafeSQLiteStore):
         """
         conn = self._get_conn()
         now = datetime.now(UTC).isoformat()
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO hash_registry
-            (content_hash, uuid, path, doc_type, status, registered_at, last_verified)
-            VALUES (?, ?, ?, ?, 'active', ?, ?)
-            """,
-            (content_hash, str(uuid), path, doc_type, now, now),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO hash_registry
+                (content_hash, uuid, path, doc_type, status, registered_at, last_verified)
+                VALUES (?, ?, ?, ?, 'active', ?, ?)
+                """,
+                (content_hash, str(uuid), path, doc_type, now, now),
+            )
 
     def lookup_by_hash(self, content_hash: str) -> RegistryEntry | None:
         """
@@ -159,11 +159,11 @@ class HashRegistry(ThreadSafeSQLiteStore):
             True if entry was updated, False if not found
         """
         conn = self._get_conn()
-        cursor = conn.execute(
-            "UPDATE hash_registry SET path = ? WHERE content_hash = ?",
-            (new_path, content_hash),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE hash_registry SET path = ? WHERE content_hash = ?",
+                (new_path, content_hash),
+            )
         return cursor.rowcount > 0
 
     def update_status(self, content_hash: str, status: str) -> bool:
@@ -180,11 +180,11 @@ class HashRegistry(ThreadSafeSQLiteStore):
             True if entry was updated, False if not found
         """
         conn = self._get_conn()
-        cursor = conn.execute(
-            "UPDATE hash_registry SET status = ? WHERE content_hash = ?",
-            (status, content_hash),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE hash_registry SET status = ? WHERE content_hash = ?",
+                (status, content_hash),
+            )
         return cursor.rowcount > 0
 
     def mark_verified(self, content_hash: str) -> bool:
@@ -199,11 +199,11 @@ class HashRegistry(ThreadSafeSQLiteStore):
         """
         conn = self._get_conn()
         now = datetime.now(UTC).isoformat()
-        cursor = conn.execute(
-            "UPDATE hash_registry SET last_verified = ? WHERE content_hash = ?",
-            (now, content_hash),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "UPDATE hash_registry SET last_verified = ? WHERE content_hash = ?",
+                (now, content_hash),
+            )
         return cursor.rowcount > 0
 
     def delete(self, content_hash: str) -> bool:
@@ -217,11 +217,11 @@ class HashRegistry(ThreadSafeSQLiteStore):
             True if entry was deleted, False if not found
         """
         conn = self._get_conn()
-        cursor = conn.execute(
-            "DELETE FROM hash_registry WHERE content_hash = ?",
-            (content_hash,),
-        )
-        conn.commit()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM hash_registry WHERE content_hash = ?",
+                (content_hash,),
+            )
         return cursor.rowcount > 0
 
     def list_by_status(

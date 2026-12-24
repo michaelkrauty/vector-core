@@ -42,7 +42,7 @@ class ChunkPayloadMixin(BaseModel):
     content: str = Field(description="Chunk text content (may be truncated)")
 
 
-# --- Note payloads (mcp-notes) ---
+# --- Note payloads ---
 
 
 class NotePayload(BasePayload):
@@ -72,7 +72,7 @@ class NoteChunkPayload(BasePayload, ChunkPayloadMixin):
     category: str | None = Field(default=None, description="Category from path")
 
 
-# --- Code payloads (mcp-codesearch) ---
+# --- Code payloads ---
 
 
 class CodeFilePayload(BasePayload):

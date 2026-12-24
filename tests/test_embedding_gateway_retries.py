@@ -90,6 +90,7 @@ async def test_gateway_retry_budget_payload_limiter_and_final_error(
         document_prefix="passage: ",
         global_concurrency=0,
         cache_path=tmp_path / "cache.db",
+        document_retry_timeout=3.5,  # Room for waits of 1 and 2 seconds
     ) as client:
         client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         monkeypatch.setattr(client._request_limiter, "acquire", acquire)

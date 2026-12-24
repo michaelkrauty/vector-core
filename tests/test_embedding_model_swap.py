@@ -291,7 +291,7 @@ async def test_429_honors_retry_after(
             return httpx.Response(429, headers={"Retry-After": header} if header else {})
         return backend(request)
 
-    async with make_client(tmp_path) as client:
+    async with make_client(tmp_path, document_retry_timeout=60) as client:
         await attach(client, respond)
         with monkeypatch.context() as patch:
             patch.setattr("vector_core.utils.retry.asyncio.sleep", sleep)

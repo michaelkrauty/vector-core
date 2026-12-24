@@ -483,7 +483,7 @@ async def test_fact_batch_propagates_recovery_required_and_stops_before_next_fac
         if recovery_required
         else original
     )
-    write = AsyncMock(side_effect=[failure, None])
+    write = AsyncMock(side_effect=[failure, set()])
     monkeypatch.setattr(indexer, "_index_fact", write)
     if recovery_required:
         with pytest.raises(FragmentGroupRecoveryError) as caught:

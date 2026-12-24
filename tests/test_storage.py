@@ -209,6 +209,7 @@ class TestCollectionManagement:
 
         with patch.object(storage, "_get_client") as mock_get_client:
             mock_client = AsyncMock()
+            mock_client.get_collection.return_value = MagicMock(payload_schema={})
             mock_get_client.return_value = mock_client
 
             await storage.ensure_payload_indexes(
@@ -660,7 +661,7 @@ class TestMetadataStorage:
         """Strings that look like non-dict JSON stay strings.
 
         store_metadata only JSON-serializes dict values, so get_metadata
-        must only deserialize dict-shaped strings — a stored "123" or
+        must only deserialize dict-shaped strings: a stored "123" or
         "true" coming back as int/bool would be an asymmetric round-trip.
         """
         storage = QdrantStorage()
@@ -985,8 +986,8 @@ class TestHealthCheck:
 
     @pytest.mark.asyncio
     async def test_reconnect_creates_new_client(self):
-        """_reconnect closes old client and creates new one."""
-        storage = QdrantStorage()
+        """_reconnect replaces the client, closing the old one after its requests ended."""
+        storage = QdrantStorage(timeout=30)
 
         old_client = AsyncMock()
         storage._client = old_client
@@ -998,6 +999,84 @@ class TestHealthCheck:
 
             await storage._reconnect()
 
-            old_client.close.assert_called_once()
             assert storage._client is new_client
             assert storage._healthy is False
+            await asyncio.sleep(0)
+            old_client.close.assert_not_called()  # Requests may still be in flight on it.
+
+            await storage.close()
+            old_client.close.assert_awaited_once()
+
+    async def test_replaced_client_closes_after_the_transport_timeout(self):
+        storage = QdrantStorage(timeout=1)
+        storage.timeout = 0.01
+        old_client = storage._client = AsyncMock()
+        with patch("vector_core.storage.qdrant.AsyncQdrantClient"):
+            await storage._reconnect()
+        await asyncio.wait_for(asyncio.gather(*storage._retiring), timeout=5)
+        old_client.close.assert_awaited_once()
+        assert storage._retiring == {}
+
+    @pytest.mark.parametrize("state", ["not started", "waiting", "closing", "cancelled"])
+    async def test_close_waits_until_every_client_is_closed(self, state):
+        storage = QdrantStorage()
+        storage.timeout = 0 if state == "closing" else 30
+        closed = set()
+
+        class Client:
+            def __init__(self, **_):
+                self.closing = asyncio.Event()
+
+            async def close(self):
+                self.closing.set()
+                await asyncio.sleep(0.01)
+                closed.add(self)
+
+        with patch("vector_core.storage.qdrant.AsyncQdrantClient", Client):
+            clients = []
+            for _ in range(2):
+                await storage._reconnect()
+                clients.append(storage._client)
+            if state == "waiting":
+                await asyncio.sleep(0.01)
+            elif state == "closing":
+                await clients[0].closing.wait()
+            closing = asyncio.create_task(storage.close())
+            await clients[1].closing.wait()
+            if state == "cancelled":
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closing
+                assert clients[1] not in closed
+                closing = storage.close()
+            else:  # A request that is still running may reconnect meanwhile.
+                await storage._reconnect()
+                clients.append(storage._client)
+            await closing
+            assert closed >= set(clients[:2])
+            await storage.close()
+        assert closed == set(clients)
+        assert storage._client is None
+
+    async def test_failed_close_can_be_repeated(self):
+        storage = QdrantStorage()
+        client = storage._client = AsyncMock()
+        client.close.side_effect = [OSError("broken"), None]
+        with pytest.raises(OSError, match="broken"):
+            await storage.close()
+        await storage.close()
+        assert client.close.await_count == 2
+        assert storage._client is None
+
+    def test_close_does_not_wait_for_another_event_loop(self):
+        storage = QdrantStorage()
+        storage._client = AsyncMock()
+        with patch("vector_core.storage.qdrant.AsyncQdrantClient", return_value=AsyncMock()):
+            other = asyncio.new_event_loop()
+            other.run_until_complete(storage._reconnect())
+            asyncio.run(asyncio.wait_for(storage.close(), 5))
+        assert storage._client is None
+        [task] = storage._retiring
+        task.cancel()
+        other.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        other.close()

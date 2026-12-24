@@ -1,12 +1,14 @@
 """Centralized settings for vector-core using pydantic-settings."""
 
 import logging
+import math
 import os
+import threading
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, Self
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 
 from pydantic import (
     Field,
@@ -25,6 +27,7 @@ from pydantic_settings import (
 )
 
 from vector_core.config import (
+    finite_number,
     load_embedding_config,
     normalize_modalities,
     resolve_profile_name,
@@ -79,7 +82,8 @@ class _EmbeddingProfileSource(PydanticBaseSettingsSource):
 class VectorCoreSettings(BaseSettings):
     """Base settings for vector-core. Extend for domain-specific settings."""
 
-    model_config = SettingsConfigDict(env_prefix="VECTOR_")
+    # The input of a validation error can be every setting, API keys included.
+    model_config = SettingsConfigDict(env_prefix="VECTOR_", hide_input_in_errors=True)
 
     # Key of this server's override in the profile config's [servers] table.
     embedding_service_name: ClassVar[str | None] = None
@@ -87,12 +91,11 @@ class VectorCoreSettings(BaseSettings):
 
     # Qdrant
     qdrant_url: str = "http://localhost:6333"
-    qdrant_api_key: str | None = None
+    qdrant_api_key: str | None = Field(default=None, repr=False)
 
-    # Collection name override (for unified servers like notes/docs)
-    # If set, use this exact name; otherwise generate from path
-    # NOTE: This is intended for mcp-notes/mcp-docs sharing a collection.
-    # mcp-codesearch uses its own collection_name() function and is unaffected.
+    # Collection name override, for servers that share one collection.
+    # If set, use this exact name; otherwise generate from path.
+    # A server that names its collections itself is unaffected.
     collection_name: str | None = None
 
     # Embeddings (OpenAI-compatible API)
@@ -102,6 +105,10 @@ class VectorCoreSettings(BaseSettings):
     embedding_batch_size: int = 8
     embedding_concurrency: int = 2
     embedding_timeout: int = 120
+    # How long a request keeps retrying while the backend is unavailable. Indexing
+    # and migrations ride out a restart; a query fails while someone still waits.
+    embedding_document_retry_timeout_seconds: float = 600.0
+    embedding_query_retry_timeout_seconds: float = 5.0
     # Bounds apply to the complete formatted input, including its role prefix.
     embedding_max_text_chars: int | None = None
     embedding_profile: Literal["auto", "raw", "qwen3", "nemotron3"] = "auto"
@@ -166,6 +173,11 @@ class VectorCoreSettings(BaseSettings):
     sparse_weight: float = 0.8
     rrf_k: int = 60
     rrf_prefetch_limit: int = 50
+
+    # Search - BM25 weights of sparse document vectors: k1 is how slowly repeated
+    # terms saturate, b how strongly long documents are discounted (0 = not at all)
+    bm25_k1: float = 1.2
+    bm25_b: float = 0.75
 
     # Timeouts (seconds)
     # search_timeout and qdrant_operation_timeout nest: the latter is the
@@ -324,6 +336,18 @@ class VectorCoreSettings(BaseSettings):
             raise ValueError(f"{info.field_name} must be non-negative, got {v}")
         return v
 
+    @field_validator(
+        "embedding_document_retry_timeout_seconds",
+        "embedding_query_retry_timeout_seconds",
+        "bm25_k1",
+        "bm25_b",
+        mode="after",
+    )
+    @classmethod
+    def validate_finite_float(cls, v: float, info: ValidationInfo) -> float:
+        name = str(info.field_name)
+        return finite_number(name, v, maximum=1 if name == "bm25_b" else math.inf)
+
     @field_validator("embedding_dim", mode="after")
     @classmethod
     def validate_embedding_dim_reasonable(cls, v: int) -> int:
@@ -352,8 +376,54 @@ class VectorCoreSettings(BaseSettings):
         return self
 
 
+_defaults: list[VectorCoreSettings] = []
+_defaults_lock = threading.Lock()
+
+
+def _default_settings() -> VectorCoreSettings:
+    """The default settings, built once, as threads that built their own would lose changes."""
+    if not _defaults:
+        with _defaults_lock:
+            if not _defaults:
+                _defaults.append(VectorCoreSettings())
+    return _defaults[0]
+
+
+class _DefaultSettings:
+    """Stands in for the default settings, which are built on first use, not on import.
+
+    So a wrong environment breaks neither an import nor ``--help``, and a command
+    can report what is wrong with it. ``isinstance()`` and tools that patch
+    attributes, which look at ``__class__`` and ``__dict__``, see the settings.
+    Special methods that Python looks up on the class are forwarded one by one.
+    """
+
+    __slots__ = ()
+
+    def __getattribute__(self, name: str) -> Any:
+        return getattr(_default_settings(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(_default_settings(), name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(_default_settings(), name)
+
+    def __copy__(self) -> VectorCoreSettings:
+        return _default_settings().model_copy()
+
+    def __iter__(self) -> Iterator[tuple[str, Any]]:
+        return iter(_default_settings())
+
+    def __repr__(self) -> str:
+        return repr(_default_settings())
+
+    def __str__(self) -> str:
+        return str(_default_settings())
+
+
 # Default settings instance (can be overridden)
-settings = VectorCoreSettings()
+settings = cast(VectorCoreSettings, _DefaultSettings())
 
 
 @cache
@@ -407,6 +477,8 @@ class VectorCoreSettingsMixin:
             "embedding_batch_size",
             "embedding_concurrency",
             "embedding_timeout",
+            "embedding_document_retry_timeout_seconds",
+            "embedding_query_retry_timeout_seconds",
             "embedding_max_text_chars",
             "embedding_profile",
             "embedding_query_instruction",
@@ -451,6 +523,8 @@ class VectorCoreSettingsMixin:
             "sparse_weight",
             "rrf_k",
             "rrf_prefetch_limit",
+            "bm25_k1",
+            "bm25_b",
             # Timeouts
             "search_timeout",
             "qdrant_operation_timeout",
