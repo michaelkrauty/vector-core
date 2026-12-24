@@ -7,6 +7,7 @@ These focus on the indexer processing the COMPLETE fact corpus:
 """
 
 import asyncio
+import json
 import sqlite3
 import tempfile
 import threading
@@ -17,15 +18,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import PointStruct, SparseVector
+from qdrant_client.models import CountResult, PointStruct, PointVectors, Record, SparseVector
 
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.facts import indexer as indexer_module
 from vector_core.facts.database import FactStore
 from vector_core.facts.indexer import FACTS_CODEBASE_ID, FactIndexer, generate_fact_text
+from vector_core.facts.models import FactSource, SourceStatus, SourceType
 from vector_core.settings import settings
 from vector_core.storage import fragment_recovery
 from vector_core.storage.embedding_fragments import FRAGMENT_KEY, is_derived_fragment
@@ -56,6 +59,17 @@ def vocab(temp_dir):
     return GlobalVocabulary(db_path=temp_dir / "vocab.db")
 
 
+def _records(*payloads):
+    """A mocked scroll_records() over points with these payloads."""
+    vector = {"sparse": SparseVector(indices=[], values=[])}
+
+    async def scroll(*args, **kwargs):
+        for index, payload in enumerate(payloads):
+            yield Record(id=index, payload=payload, vector=vector)
+
+    return MagicMock(side_effect=scroll)
+
+
 @pytest.fixture
 def mock_storage(temp_dir, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", temp_dir)
@@ -67,7 +81,7 @@ def mock_storage(temp_dir, monkeypatch):
     storage.upsert_batch = AsyncMock()
     storage.delete_by_filter = AsyncMock()
     storage.delete_points = AsyncMock()
-    storage.scroll_points = AsyncMock(return_value=[])
+    storage.scroll_records = _records()
     storage.close = AsyncMock()
     storage.get_client = AsyncMock(
         return_value=SimpleNamespace(
@@ -186,8 +200,8 @@ class TestIncrementalVocabularyCorpus:
         assert vocab.get_codebase_doc_count(FACTS_CODEBASE_ID) == 3
 
         # The first three facts are now "already indexed".
-        mock_storage.scroll_points = AsyncMock(
-            return_value=[{"fact_id": str(f.id)} for f in initial]
+        mock_storage.scroll_records = _records(
+            *({"fact_id": str(f.id), "modified": f.modified.isoformat()} for f in initial)
         )
         # Add two more facts and run an incremental pass.
         _make_facts_extra = [
@@ -230,8 +244,12 @@ class TestIndexAllRobustness:
     async def test_skips_fact_whose_tokenization_fails(
         self, indexer, store, vocab, mock_storage, monkeypatch
     ):
-        store.create("poison", "relates_to", "value")
-        store.create("good", "relates_to", "value2")
+        facts = [
+            store.create("poison", "relates_to", "value"),
+            store.create("good", "relates_to", "value2"),
+        ]
+        delete_stale = AsyncMock(return_value={})
+        monkeypatch.setattr(indexer, "_delete_stale_facts", delete_stale)
 
         real_tokenize = vocab.tokenize
 
@@ -244,10 +262,12 @@ class TestIndexAllRobustness:
 
         result = await indexer.index_all(force=True)
 
-        # The poison fact is skipped; only the good fact is counted and upserted.
-        assert result["total"] == 1
-        assert result["indexed"] == 1
+        assert (result["total"], result["indexed"], result["failed"]) == (2, 1, 1)
+        # Unlike a fact that is gone, it keeps the point of an earlier run.
+        delete_stale.assert_awaited_once()
+        assert delete_stale.await_args.args[1] == {str(fact.id) for fact in facts}
         assert mock_storage.upsert_batch.await_count == 1
+        assert vocab.get_codebase_doc_count(FACTS_CODEBASE_ID) == 1
 
     @pytest.mark.asyncio
     async def test_force_does_not_delete_when_corpus_read_fails(
@@ -331,7 +351,7 @@ class TestGenerationTargets:
 
     async def test_incremental_scan_uses_resolved_target(self, indexer, mock_storage):
         await indexer.index_all()
-        assert mock_storage.scroll_points.call_args.args[0] == "test_generation"
+        assert mock_storage.scroll_records.call_args.args[0] == "test_generation"
 
     async def test_delete_uses_resolved_target(self, indexer, store, mock_storage, migration):
         fact = store.create("subject", "relates_to", "object")
@@ -660,13 +680,16 @@ class TestSingleFactVocabulary:
         fact = store.create("kestrel", "hunts", "voles")
         store.create("heron", "eats", "fish")
         await live.index_all(force=True)
-        # A point predating the current payload layout: no readable fact text.
+        # A point that tells none of its tokens: no readable fact text, no sparse vector.
         target = await active_embedding_collection(live.storage, live.logical_name)
         client = await live.storage.get_client()
         await client.delete_payload(
             target,
             keys=["content", "embedding_text_field", "embedding_fragment"],
             points=[generate_point_id(f"fact:{fact.id}")],
+        )
+        await client.delete_vectors(
+            target, vectors=["sparse"], points=[generate_point_id(f"fact:{fact.id}")]
         )
 
         fact = store.update(fact.id, context="orchard")
@@ -823,11 +846,11 @@ class TestContributionTracksStoredFacts:
         real_scan = live._stored_fact_tokens
         scans = []
 
-        async def flaky_scan(collection, fact_id=None):
+        async def flaky_scan(collection, fact_id=None, **kwargs):
             scans.append(fact_id)
             if len(scans) == 1:
                 raise RuntimeError("scroll failed")
-            return await real_scan(collection, fact_id)
+            return await real_scan(collection, fact_id, **kwargs)
 
         monkeypatch.setattr(live, "_stored_fact_tokens", flaky_scan)
         live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
@@ -852,6 +875,174 @@ class TestContributionTracksStoredFacts:
         assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
         assert vocab._get_doc_freq()["orchard"] == 1
         assert vocab._get_doc_freq()["meadow"] == 0
+
+
+class TestPointsOfAnEarlierRelease:
+    """Release 1.14 split names differently, so today's split of a stored text is not what
+    it registered. Retiring or replacing such a point must count exactly its old tokens out."""
+
+    TEXT_TOKENS_OF_1_14 = {"get", "user", "runs", "rt", "entity"}
+
+    @pytest.fixture
+    async def old_fact(self, live, store, vocab):
+        """A fact indexed by 1.14, next to a document of another codebase."""
+        fact = store.create("getUser", "runs", "RTX3090")
+        await live.index_fact(fact)
+        assert set(vocab.tokenize(generate_fact_text(fact))) != self.TEXT_TOKENS_OF_1_14
+        vocab.register_codebase(FACTS_CODEBASE_ID, [self.TEXT_TOKENS_OF_1_14])
+        vocab.register_codebase("notes", [{"user", "rtx"}])
+        indices = vocab._get_vocab()
+        await self._store_sparse(live, fact, [indices[t] for t in self.TEXT_TOKENS_OF_1_14])
+        return fact
+
+    @staticmethod
+    async def _store_sparse(live, fact, indices):
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        vector = SparseVector(indices=sorted(indices), values=[1.0] * len(indices))
+        point_id = generate_point_id(f"fact:{fact.id}")
+        await client.update_vectors(
+            target, points=[PointVectors(id=point_id, vector={"sparse": vector})]
+        )
+
+    @staticmethod
+    def _assert_counts(vocab, facts):
+        """The contribution is exactly these token sets, and other codebases kept theirs."""
+        documents = [{"user", "rtx"}, *facts]
+        frequencies = Counter(token for tokens in documents for token in tokens)
+        assert _facts_vocab(vocab) == (len(facts), dict(frequencies))
+        assert vocab.average_length == sum(map(len, documents)) / len(documents)
+
+    async def test_deletion_retires_the_tokens_it_was_indexed_with(self, live, vocab, old_fact):
+        self._assert_counts(vocab, [self.TEXT_TOKENS_OF_1_14])
+        await live.delete_fact_index(old_fact.id)
+        self._assert_counts(vocab, [])
+
+    async def test_update_replaces_the_tokens_it_was_indexed_with(
+        self, live, store, vocab, old_fact
+    ):
+        fact = store.update(old_fact.id, context="maxRetries")
+        await live.index_fact(fact)
+        self._assert_counts(vocab, [set(vocab.tokenize(generate_fact_text(fact)))])
+
+    async def test_failed_update_keeps_the_tokens_it_was_indexed_with(
+        self, live, store, vocab, old_fact
+    ):
+        live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
+        with pytest.raises(EmbeddingServiceError):
+            await live.index_fact(store.update(old_fact.id, context="maxRetries"))
+        self._assert_counts(vocab, [self.TEXT_TOKENS_OF_1_14])
+
+    async def test_incremental_run_mixes_both_and_a_forced_one_does_not(
+        self, live, store, vocab, old_fact
+    ):
+        new_fact = store.create("kestrel", "hunts", "voles")
+        new_tokens = set(vocab.tokenize(generate_fact_text(new_fact)))
+        assert (await live.index_all())["indexed"] == 1
+        self._assert_counts(vocab, [self.TEXT_TOKENS_OF_1_14, new_tokens])
+        await live.index_all(force=True)
+        self._assert_counts(vocab, [set(vocab.tokenize(generate_fact_text(old_fact))), new_tokens])
+
+    @pytest.mark.parametrize("vector", ["missing", "of another vocabulary"])
+    async def test_text_decides_without_a_usable_sparse_vector(self, live, store, vocab, vector):
+        vocab.register_codebase("notes", [{"user", "rtx"}])
+        fact = store.create("getUser", "runs", "RTX3090")
+        await live.index_fact(fact)
+        if vector == "missing":
+            target = await active_embedding_collection(live.storage, live.logical_name)
+            client = await live.storage.get_client()
+            await client.delete_vectors(
+                target, vectors=["sparse"], points=[generate_point_id(f"fact:{fact.id}")]
+            )
+        else:
+            await self._store_sparse(live, fact, [10_000, 10_001])
+        await live.delete_fact_index(fact.id)
+        self._assert_counts(vocab, [])
+
+
+class TestStaleFacts:
+    """An incremental run indexes again what no longer matches the store."""
+
+    async def test_change_of_a_source_status_reaches_the_index(self, live, store):
+        source = FactSource(source_type=SourceType.DOCUMENT, content_hash="report")
+        fact = store.create("kestrel", "hunts", "voles", source=source)
+        store.create("heron", "eats", "fish")
+        await live.index_all()
+        assert (await live.index_all())["indexed"] == 0
+
+        store.update_source_status(content_hash="report", new_status=SourceStatus.MODIFIED)
+        assert (await live.index_all())["indexed"] == 1
+        [point] = await _fact_points(live, fact.id)
+        assert point.payload["has_modified_source"] is True
+
+    async def test_vector_of_another_vocabulary_is_replaced(self, live, store, vocab):
+        """The vocabulary starts anew if the cache directory is deleted."""
+        facts = _make_facts(store, 2)
+        await live.index_all()
+        conn = vocab._get_conn()
+        with conn:
+            for table in ("vocabulary", "codebase_contributions", "codebase_doc_counts"):
+                conn.execute(f"DELETE FROM {table}")
+        vocab._invalidate_cache()
+        vocab.register_codebase("notes", [{f"word{i}" for i in range(20)}])
+        assert (await live.index_all())["indexed"] == 2
+        assert (await live.index_all())["indexed"] == 0
+        for fact in facts:
+            [point] = await _fact_points(live, fact.id)
+            tokens = set(vocab.get_tokens_by_indices(point.vector["sparse"].indices).values())
+            assert tokens == set(vocab.tokenize(generate_fact_text(fact)))
+
+    async def test_point_without_a_modification_stamp_is_replaced(self, live, store):
+        facts = _make_facts(store, 2)
+        await live.index_all()
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        point_id = generate_point_id(f"fact:{facts[0].id}")
+        await client.delete_payload(target, keys=["modified"], points=[point_id])
+
+        assert (await live.index_all())["indexed"] == 1
+        [point] = await _fact_points(live, facts[0].id)
+        assert point.payload["modified"] == facts[0].modified.isoformat()
+        assert (await live.index_all())["indexed"] == 0
+
+
+async def test_persistent_server_errors_stop_index_all(store, qdrant, vocab, monkeypatch):
+    """HTTP 500 can concern a single fact, but not one after another: waiting out the
+    circuit for each remaining fact would hold the collection lock for hours."""
+    waits = AsyncMock()
+    monkeypatch.setattr("vector_core.embeddings.client.asyncio.sleep", waits)
+    requests = []
+
+    def respond(request):
+        texts = json.loads(request.content)["input"]
+        if texts == ["x"]:  # The identity probe
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+        requests.extend(texts)
+        return httpx.Response(500, text="broken")
+
+    live = _live_indexer(store, qdrant, vocab)
+    live._embedder = EmbeddingClient(
+        model="A", dim=2, global_concurrency=0, document_retry_timeout=600
+    )
+    live.embedder._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        _make_facts(store, 12)
+        result = await live.index_all()
+    finally:
+        await live.embedder.close()
+
+    assert len(requests) == 5  # The circuit breaker's threshold
+    waits.assert_not_awaited()
+    assert (result["total"], result["indexed"], result["failed"]) == (12, 0, 12)
+    assert _facts_vocab(vocab) == (0, {})
+
+
+async def test_index_fact_replaces_the_retry_budget(live, store):
+    fact = store.create("kestrel", "hunts", "voles")
+    await live.index_fact(fact)
+    assert "retry_timeout" not in live.embedder.embed_all.await_args.kwargs
+    await live.index_fact(fact, retry_timeout=10)
+    assert live.embedder.embed_all.await_args.kwargs["retry_timeout"] == 10
 
 
 class TestCancellationAccounting:
@@ -939,12 +1130,9 @@ class TestForceRebuild:
         embed = live.embedder.embed_all.side_effect
         live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
         await live.index_all(force=True)
-        # An unowned point is deleted as stale; a named one survives the outage.
-        assert len(await client.retrieve(target, [point_id])) == named
+        # Its ID tells whose it is even if it names no fact.
+        assert len(await client.retrieve(target, [point_id])) == 1
         live.embedder.embed_all.side_effect = embed
-        if not named:
-            await live.index_all(force=True)
-            await client.set_payload(target, damage, points=[point_id])
 
         assert (await live.index_all(force=True))["indexed"] == 1
 
@@ -952,6 +1140,99 @@ class TestForceRebuild:
         assert len(stored) == 1
         assert stored[0].payload[FRAGMENT_KEY]["count"] == 1
         assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+    async def test_points_of_other_types_stay(self, live, store):
+        """Other points of a shared collection can refer to a fact."""
+        kept, gone = _make_facts(store, 2)
+        await live.index_all(force=True)
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        for index, fact in enumerate((kept, gone), start=1):
+            payload = {"type": "document", "fact_id": str(fact.id)}
+            point = PointStruct(id=index, payload=payload, vector={"dense": [0.0, 1.0]})
+            await client.upsert(target, [point])
+        damage = {FRAGMENT_KEY: "broken"}
+        await client.set_payload(target, damage, points=[generate_point_id(f"fact:{kept.id}")])
+        store.delete(gone.id)
+        assert (await live.index_all(force=True))["indexed"] == 1
+        assert await client.count(target) == CountResult(count=4)
+        await live.delete_fact_index(kept.id)
+        assert await client.count(target) == CountResult(count=3)
+        assert len(await client.retrieve(target, [1, 2])) == 2
+
+    async def test_documents_that_name_a_fact_do_not_count_as_it(self, live, store, vocab):
+        fact = _make_facts(store, 1)[0]
+        target = (await live._ensure_generation()).physical_name
+        client = await live.storage.get_client()
+        payload = {"type": "document", "fact_id": str(fact.id), "content": "walrus"}
+        vocab.register_codebase("notes", [{"walrus"}])
+        await client.upsert(target, [PointStruct(id=1, payload=payload, vector={"dense": [0, 1]})])
+        await live.index_fact(fact)
+        assert _facts_vocab(vocab)[1]["walrus"] == 1
+
+    @pytest.mark.parametrize("damage", ["unmarked", "broken", "of another fact"])
+    async def test_forced_run_replaces_damaged_fragments(self, store, qdrant, vocab, damage):
+        """Whatever their markers and payloads say, and also if the fact has another text by now."""
+        live = _live_indexer(store, qdrant, vocab, budget=30)
+        facts = [store.create(name, "is", "long " * 12) for name in ("kestrel", "heron")]
+        await live.index_all(force=True)
+
+        async def payloads(fact):
+            return {point.id: point.payload for point in await _fact_points(live, fact.id)}
+
+        before = {fact.id: await payloads(fact) for fact in facts}
+        assert min(map(len, before.values())) > 1
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        for fact, other in (facts, facts[::-1]):
+            stored = before[fact.id]
+            child = next(key for key in stored if stored[key][FRAGMENT_KEY]["index"])
+            if damage == "unmarked":
+                await client.delete_payload(target, [FRAGMENT_KEY], points=[child])
+            else:
+                await client.set_payload(target, {FRAGMENT_KEY: "broken"}, points=[child])
+            if damage == "of another fact":
+                await client.set_payload(target, {"fact_id": str(other.id)}, points=[child])
+        changed = store.update(facts[0].id, context="longer " * 6)
+
+        assert (await live.index_all(force=True))["indexed"] == 2
+        assert await payloads(facts[1]) == before[facts[1].id]
+        stored = (await payloads(changed)).values()
+        assert {len(stored)} == {payload[FRAGMENT_KEY]["count"] for payload in stored}
+        assert _facts_vocab(vocab) == await _contribution_of_stored_points(live, vocab)
+
+    async def test_fact_with_a_broken_marker_still_counts(self, live, store, vocab):
+        fact = _make_facts(store, 1)[0]
+        await live.index_all(force=True)
+        before = _facts_vocab(vocab)
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        point_id = generate_point_id(f"fact:{fact.id}")
+        await client.set_payload(target, {FRAGMENT_KEY: "broken"}, points=[point_id])
+        live.embedder.embed_all.side_effect = EmbeddingServiceError("embedding down")
+        for force in (True, False):
+            assert (await live.index_all(force=force))["failed"] == 1
+            assert _facts_vocab(vocab) == before
+
+    async def test_malformed_points_stay_if_their_replacement_fails(self, live, store):
+        fact = _make_facts(store, 1)[0]
+        await live.index_all(force=True)
+        target = await active_embedding_collection(live.storage, live.logical_name)
+        client = await live.storage.get_client()
+        point_id = generate_point_id(f"fact:{fact.id}")
+        await client.set_payload(target, {FRAGMENT_KEY: "broken"}, points=[point_id])
+        before = await _fact_points(live, fact.id)
+        upsert, attempts = client.upsert, []
+
+        async def fail_once(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise OSError("storage down")
+            return await upsert(*args, **kwargs)
+
+        client.upsert = fail_once
+        assert (await live.index_all(force=True))["failed"] == 1
+        assert await _fact_points(live, fact.id) == before
 
     async def test_healthy_points_survive_other_value_errors(self, live, store, monkeypatch):
         fact = _make_facts(store, 1)[0]

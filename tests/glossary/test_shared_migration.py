@@ -13,7 +13,6 @@ from vector_core.facts.database import FactStore
 from vector_core.facts.indexer import FactIndexer, generate_fact_text
 from vector_core.glossary.indexer import GlossaryIndexer, _generate_embedding_content
 from vector_core.glossary.store import GlossaryStore
-from vector_core.glossary.tools import GlossaryToolHelper
 from vector_core.settings import settings
 from vector_core.storage.embedding_fragments import source_hash
 from vector_core.storage.embedding_migration import (
@@ -182,7 +181,7 @@ async def test_old_indexer_cannot_write_after_space_is_superseded(resources):
     assert await points(storage, target) == before
 
 
-async def test_glossary_tool_updates_only_after_recovering_legacy_row(resources):
+async def test_glossary_operation_recovers_a_legacy_row_before_it_changes(resources):
     storage, glossary, _, vocab = resources
     entry = glossary.create("API", "Interface", "old " * 1000, "software", ["First"])
     payload = GlossaryIndexer._create_payload(entry)
@@ -191,13 +190,13 @@ async def test_glossary_tool_updates_only_after_recovering_legacy_row(resources)
     await seed(storage, payload, point_id=point_id)
     before = await points(storage, "shared")
     client = embedder()
-    helper = GlossaryToolHelper(
-        glossary, GlossaryIndexer("shared", glossary, storage, client, vocab)
-    )
+    indexer = GlossaryIndexer("shared", glossary, storage, client, vocab)
 
-    result = await helper.update_entry("API", definition="updated definition", aliases=["Second"])
+    async with indexer.collection_operation() as generation:
+        scoped = GlossaryIndexer("shared", glossary, storage, client, vocab, generation=generation)
+        glossary.update(entry.id, definition="updated definition", aliases=["Second"])
+        await scoped.index_entry(entry.id)
 
-    assert result["definition"] == "updated definition"
     target = await active_embedding_collection(storage, "shared")
     current = await points(storage, target)
     assert current[point_id].payload["embedding_text"] == _generate_embedding_content(
@@ -208,24 +207,18 @@ async def test_glossary_tool_updates_only_after_recovering_legacy_row(resources)
     assert await points(storage, "shared") == before
 
 
-async def test_glossary_tool_leaves_sqlite_unchanged_when_migration_fails(resources):
+async def test_glossary_operation_fails_before_a_change_if_the_row_no_longer_matches(resources):
     storage, glossary, _, vocab = resources
     entry = glossary.create("API", "Interface", "definition", "software", ["First"])
     payload = GlossaryIndexer._create_payload(entry)
     del payload["embedding_text"]
     payload["domain"] = "stale"
     await seed(storage, payload)
-    helper = GlossaryToolHelper(
-        glossary, GlossaryIndexer("shared", glossary, storage, embedder(), vocab)
-    )
+    indexer = GlossaryIndexer("shared", glossary, storage, embedder(), vocab)
 
     with pytest.raises(EmbeddingMigrationError, match="does not match"):
-        await helper.update_entry("API", definition="changed")
-
-    assert glossary.read(entry.id) == entry
-    with pytest.raises(EmbeddingMigrationError, match="does not match"):
-        await helper.delete_entry("API")
-    assert glossary.read(entry.id) == entry
+        async with indexer.collection_operation():
+            pytest.fail("the operation must not start")
 
 
 async def test_bound_glossary_search_does_not_wait_for_the_collection_lock(resources):

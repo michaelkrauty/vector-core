@@ -6,20 +6,48 @@ avoid code duplication.
 """
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Container, Iterable
+from functools import lru_cache
 
 from rapidfuzz import process
-from rapidfuzz.distance import Levenshtein
+from rapidfuzz.distance import OSA, Levenshtein
 
 # Compiled regex patterns for tokenization (module-level for performance)
-# Matches identifiers: start with letter/underscore, followed by alphanumeric/underscore
-IDENTIFIER_PATTERN = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
-# Matches camelCase parts: lowercase word optionally preceded by uppercase, or uppercase runs
-CAMEL_CASE_PATTERN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)")
+# Matches identifiers, words and numbers: runs of ASCII letters, digits and underscores
+IDENTIFIER_PATTERN = re.compile(r"[a-zA-Z0-9_]+")
+# Matches the subwords of a run without underscores: an acronym, also before a
+# plural "s" or a capitalized word (LLMs, HTTPServer), a word, or a number
+CAMEL_CASE_PATTERN = re.compile(
+    r"[A-Z]{2,}(?=s(?![a-z]))|[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+"
+)
+
+# The same two for release 1.x, whose documents may still be stored (see former_tokens())
+_FORMER_IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+_FORMER_SUBWORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)")
+
+# Longer names are encoded data; indexing them whole would only grow the vocabulary.
+_MAX_COMPOUND_LENGTH = 64
+# A name with more separate numbers is a digest or encoded data (a5fecfb3e2d1),
+# whose fragments mean nothing on their own.
+_MAX_NUMBERS = 3
 
 # Fuzzy matching compares a query token only with candidates whose length is
 # within this many characters of its own.
 FUZZY_LENGTH_WINDOW = 2
+# Words that fuzzy matching may correct. One edit turns a shorter word into another
+# word (cron, crown), and a name with a digit or underscore into another name.
+_CORRECTABLE = re.compile(r"[^\W\d_]{5,}")
+# Words shorter than this match within one edit, longer ones within two.
+_TWO_EDIT_LENGTH = 9
+
+
+def former_tokens(text: str) -> set[str]:
+    """Every token that release 1.x may have taken from a text."""
+    return {
+        part.lower()
+        for name in _FORMER_IDENTIFIER.findall(text)
+        for part in _FORMER_SUBWORD.findall(name) or name.split("_")
+    }
 
 
 def levenshtein_distance(s1: str, s2: str) -> int:
@@ -68,10 +96,10 @@ def _max_qualifying_distance(max_len: int, threshold: float) -> int:
 
     Similarity falls as distance grows, so the qualifying distances are exactly
     0 through the returned value. Testing each distance with the same float
-    expression levenshtein_similarity uses keeps the boundary identical to
-    comparing the similarity itself, e.g. distance 2 at length 8 scores exactly
-    0.75 and qualifies for threshold 0.75. Distance max_len scores 0.0, which
-    never counts as a match.
+    expression the scores use keeps the boundary identical to comparing the
+    similarity itself, e.g. distance 2 at length 8 scores exactly 0.75 and
+    qualifies for threshold 0.75. Distance max_len scores 0.0, which never
+    counts as a match.
     """
     best = -1
     for distance in range(max_len):
@@ -95,10 +123,14 @@ class FuzzyCandidateIndex:
         Group tokens by length, keeping each token's position in the input.
 
         Args:
-            tokens: Candidate tokens in the order that decides ties
+            tokens: Candidate tokens in the order that decides ties. Words under
+                five letters and names with digits or underscores are left out,
+                as they only ever match exactly.
         """
         buckets: dict[int, tuple[list[str], list[int]]] = {}
         for position, token in enumerate(tokens):
+            if _CORRECTABLE.fullmatch(token) is None:
+                continue
             bucket = buckets.get(len(token))
             if bucket is None:
                 bucket = buckets[len(token)] = ([], [])
@@ -111,16 +143,19 @@ class FuzzyCandidateIndex:
         Find the candidate most similar to token.
 
         Every candidate whose length is within FUZZY_LENGTH_WINDOW of the
-        token's length is scored with levenshtein_similarity. |len(a) - len(b)|
-        is a lower bound on edit distance, so the window only skips tokens that
-        cannot be close matches; the candidates inside it are not capped, since
-        any cap could drop the closest match. A candidate qualifies when its
-        similarity is above 0.0 and at least threshold. The highest similarity
-        wins, and among equal similarities the candidate that came first in the
-        tokens the index was built from wins.
+        token's length is scored as ``1 - distance / longer length``, where the
+        optimal string alignment distance counts swapping two adjacent
+        characters as one edit. |len(a) - len(b)| is a lower bound on that
+        distance, so the window only skips tokens that cannot be close matches;
+        the candidates inside it are not capped, since any cap could drop the
+        closest match. A candidate qualifies when its similarity is above 0.0
+        and at least threshold, within one edit if either word is shorter than
+        nine letters and within two otherwise. The highest similarity wins, and
+        among equal similarities the candidate that came first in the tokens
+        the index was built from wins.
 
         Args:
-            token: Token to match
+            token: Token to match. One the index would leave out never matches.
             threshold: Minimum similarity (0-1)
 
         Returns:
@@ -130,6 +165,8 @@ class FuzzyCandidateIndex:
         best_match: str | None = None
         best_score = 0.0
         best_position = -1
+        if _CORRECTABLE.fullmatch(token) is None:
+            return best_match, best_score
 
         for length in range(
             max(0, target_len - FUZZY_LENGTH_WINDOW), target_len + FUZZY_LENGTH_WINDOW + 1
@@ -138,7 +175,10 @@ class FuzzyCandidateIndex:
             if bucket is None:
                 continue
             max_len = max(target_len, length)
-            max_distance = _max_qualifying_distance(max_len, threshold)
+            max_distance = min(
+                _max_qualifying_distance(max_len, threshold),
+                1 if min(target_len, length) < _TWO_EDIT_LENGTH else 2,
+            )
             if max_distance < 0:
                 continue
             candidates, positions = bucket
@@ -148,7 +188,7 @@ class FuzzyCandidateIndex:
             found = process.extractOne(
                 token,
                 candidates,
-                scorer=Levenshtein.distance,
+                scorer=OSA.distance,
                 processor=None,
                 score_cutoff=max_distance,
             )
@@ -187,6 +227,32 @@ DEFAULT_STOP_TOKENS: set[str] = {
 # fmt: on
 
 
+@lru_cache(maxsize=1 << 16)
+def _split_identifier(identifier: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The lowercase subwords of one identifier, and the compound names they form.
+
+    ``getUserData_v2`` has the subwords get, user, data, v and 2, and the
+    compounds getuserdata, v2 and getuserdata_v2.
+    """
+    words: list[str] = []
+    compounds: list[str] = []
+    parts = [part for part in identifier.split("_") if part]
+    for part in parts:
+        subwords = CAMEL_CASE_PATTERN.findall(part)
+        if len(subwords) == 1:
+            words.append(part)
+            continue
+        compounds.append(part)
+        if sum(map(str.isdigit, subwords)) <= _MAX_NUMBERS:
+            words.extend(subwords)
+    if len(parts) > 1:
+        compounds.append(identifier.strip("_"))
+    return (
+        tuple(word.lower() for word in words),
+        tuple(name.lower() for name in compounds if len(name) <= _MAX_COMPOUND_LENGTH),
+    )
+
+
 def default_tokenize(
     text: str,
     min_token_length: int = 2,
@@ -197,10 +263,16 @@ def default_tokenize(
     Tokenize text for sparse vectorization.
 
     Handles:
-    - camelCase splitting (getUserData -> get, user, data)
-    - snake_case splitting (get_user_data -> get, user, data)
+    - camelCase splitting (getUserData -> get, user, data, getuserdata)
+    - snake_case splitting (MAX_RETRIES -> max, retries, max_retries)
+    - Acronyms and numbers (LLMs -> llm, llms; RTX3090 -> rtx, 3090, rtx3090)
     - Stop word filtering
     - Minimum length filtering
+
+    A name that splits also yields itself, so a document with the exact name
+    scores for it on top of its subwords. Two kinds of names yield less: one of
+    more than 64 characters only its subwords, and one with more than three
+    separate numbers, such as a digest, only itself.
 
     Args:
         text: Text to tokenize
@@ -217,28 +289,27 @@ def default_tokenize(
     if stop_tokens is None:
         stop_tokens = DEFAULT_STOP_TOKENS
 
-    # Split on non-alphanumeric, keeping underscores
-    raw_tokens = IDENTIFIER_PATTERN.findall(text)
+    return [
+        token
+        for identifier in IDENTIFIER_PATTERN.findall(text)
+        for group in _split_identifier(identifier)
+        for token in group
+        if len(token) >= min_token_length and token not in stop_tokens
+    ]
 
-    tokens = []
-    for token in raw_tokens:
-        # Split camelCase: getUserData -> get, User, Data
-        parts = CAMEL_CASE_PATTERN.findall(token)
-        if parts:
-            tokens.extend(parts)
-        else:
-            # snake_case or single word
-            tokens.extend(token.split("_"))
 
-    # Normalize and filter
-    result = []
-    for token in tokens:
-        normalized = token.lower()
-        if (
-            len(normalized) >= min_token_length
-            and normalized not in stop_tokens
-            and not normalized.isdigit()
-        ):
-            result.append(normalized)
+def correctable_tokens(query: str, tokens: Collection[str], known: Container[str]) -> set[str]:
+    """The tokens of a tokenized query that may be misspellings of known ones.
 
-    return result
+    An unknown compound whose subwords are all known is a name that does not
+    occur, not a misspelling: matching ``maxRetries`` to ``maxEntries`` would
+    outrank documents about retries.
+    """
+    unknown = {token for token in tokens if token not in known and _CORRECTABLE.fullmatch(token)}
+    if unknown:
+        present = set(tokens)
+        for words, compounds in map(_split_identifier, IDENTIFIER_PATTERN.findall(query)):
+            indexed = [word for word in words if word in present]
+            if indexed and all(word in known for word in indexed):
+                unknown.difference_update(compounds)
+    return unknown

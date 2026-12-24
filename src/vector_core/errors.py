@@ -36,19 +36,20 @@ Batch Error Collection Usage:
         print(collector.format_summary())
 """
 
+import re
 import traceback
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
-
+from urllib.parse import urlsplit, urlunsplit
 
 # =============================================================================
 # API Error Codes - for structured tool responses
 # =============================================================================
 
 
-class ErrorCode(str, Enum):
+class ErrorCode(str, Enum):  # noqa: UP042 - StrEnum changes str() of the members
     """Structured error codes for MCP tool responses.
 
     Using string enums for JSON serialization compatibility.
@@ -262,6 +263,53 @@ class PointOperationError(StorageError):
         )
 
 
+def public_url(url: str) -> str:
+    """A URL without the parts that can hold credentials: user, password and query."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return redact_url(url)
+    _, at, host = parts.netloc.rpartition("@")
+    netloc = f"<redacted>@{host}" if at else host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query and "<redacted>", ""))
+
+
+def redact_url(text: str) -> str:
+    """Hide the credentials of every URL in a text, so that an error can quote it."""
+    return re.sub(r"//[^/?#\s]*@", "//<redacted>@", text)
+
+
+class EmbeddingServiceError(Exception):
+    """Raised when the embedding service is unavailable or returns an error."""
+
+
+class CircuitBreakerOpenError(EmbeddingServiceError):
+    """Raised when circuit breaker is open and requests are blocked.
+
+    Attributes:
+        service_url: Base URL of the embedding service
+        retry_after: Seconds until another request is allowed
+    """
+
+    def __init__(self, service_url: str, retry_after: float, message: str | None = None):
+        self.service_url = service_url
+        self.retry_after = retry_after
+        super().__init__(
+            message
+            or f"Circuit breaker open: embedding service at {service_url} is unavailable. "
+            f"Will retry in {retry_after:.1f}s"
+        )
+
+
+class EmbeddingUnavailableError(CircuitBreakerOpenError):
+    """Raised when the service stayed unavailable for a request's whole retry budget.
+
+    A server error that opens the circuit raises it at once.
+    Being a CircuitBreakerOpenError, it lets a one-shot process, whose circuit
+    never opens, fall back to sparse-only search like a long-running server.
+    """
+
+
 # =============================================================================
 # Batch Error Collection - for indexing operations
 # =============================================================================
@@ -466,7 +514,10 @@ class ErrorCollector:
                 lines.append(f"    ... and {len(errors) - 3} more")
 
         if self._truncated_count > 0:
-            lines.append(f"\n(Showing {len(self.errors)} of {total} errors; {self._truncated_count} omitted)")
+            lines.append(
+                f"\n(Showing {len(self.errors)} of {total} errors; "
+                f"{self._truncated_count} omitted)"
+            )
 
         return "\n".join(lines)
 

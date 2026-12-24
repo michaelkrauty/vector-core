@@ -490,7 +490,7 @@ class _PollClock:
         self._tick = asyncio.Event()
 
     async def sleep(self, delay: float) -> None:
-        if delay < limiter_module._POLL_INTERVAL:
+        if delay < limiter_module._INTERACTIVE_POLL_INTERVAL:
             await asyncio.sleep(delay)
             return
         self.polling.set()
@@ -508,7 +508,7 @@ async def test_query_whose_first_claim_meets_a_document_scan_still_goes_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     held_before = set(limiter_module._held_fds)
-    monkeypatch.setattr(limiter_module, "_POLL_INTERVAL", 0.05)
+    monkeypatch.setattr(limiter_module, "_INTERACTIVE_POLL_INTERVAL", 0.05)
     clock = _PollClock()
     monkeypatch.setattr(limiter_module, "asyncio", clock)
     holder = GlobalRequestLimiter(1, "scope", tmp_path)

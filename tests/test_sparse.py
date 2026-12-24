@@ -4,9 +4,14 @@ import math
 import random
 
 import pytest
+from rapidfuzz.distance import OSA
 
 from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
-from vector_core.embeddings.tokenization import FuzzyCandidateIndex, levenshtein_similarity
+from vector_core.embeddings.tokenization import (
+    FuzzyCandidateIndex,
+    levenshtein_distance,
+    levenshtein_similarity,
+)
 
 
 class TestSparseVector:
@@ -372,7 +377,6 @@ class TestSparseEdgeCases:
 
     def test_levenshtein_empty_s2(self):
         """Levenshtein with empty second string (line 15)."""
-        from vector_core.embeddings.tokenization import levenshtein_distance
 
         # s1 longer than s2, s2 becomes empty after swap doesn't happen
         # actually need len(s2) == 0 after swap
@@ -381,14 +385,12 @@ class TestSparseEdgeCases:
 
     def test_levenshtein_similarity_empty_strings(self):
         """Levenshtein similarity with empty strings (line 33)."""
-        from vector_core.embeddings.tokenization import levenshtein_similarity
 
         assert levenshtein_similarity("", "test") == 0.0
         assert levenshtein_similarity("test", "") == 0.0
 
     def test_custom_tokenizer(self):
         """Custom tokenizer is used when provided (line 111)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         def my_tokenizer(text):
             return ["custom", "tokens"]
@@ -402,7 +404,6 @@ class TestSparseEdgeCases:
 
     def test_pure_snake_case_token(self):
         """Pure snake_case token splitting (line 124)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         # Token "__" has no letters so camelCase regex returns []
@@ -416,7 +417,6 @@ class TestSparseEdgeCases:
 
     def test_extend_vocab_empty_docs(self):
         """extend_vocab with empty docs returns 0 (line 185)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         vectorizer.fit(["hello world"])
@@ -427,7 +427,6 @@ class TestSparseEdgeCases:
 
     def test_vectorize_query_empty_tokens(self):
         """vectorize_query with no tokens returns empty vector (line 349)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer(min_token_length=100)  # Filter out all tokens
         vectorizer.fit(["hello world"])
@@ -440,7 +439,6 @@ class TestSparseEdgeCases:
 
     def test_vectorize_query_duplicate_tokens(self):
         """vectorize_query deduplicates tokens (line 359)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         vectorizer.fit(["hello world hello hello"])
@@ -453,10 +451,9 @@ class TestSparseEdgeCases:
 
     def test_vectorize_query_duplicate_indices(self):
         """vectorize_query skips duplicate indices (line 366, 377)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         # This is harder to test directly as it requires same index for different tokens
-        # The code handles this for fuzzy matches where different tokens might map to same vocab entry
+        # The code handles this for fuzzy matches where different tokens might map to one entry
         vectorizer = SparseVectorizer()
         vectorizer.fit(["hello world python"])
 
@@ -469,7 +466,6 @@ class TestSparseEdgeCases:
 
     def test_find_fuzzy_match_no_match(self):
         """_find_fuzzy_match returns None when no match found (line 307)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         vectorizer.fit(["hello world python"])
@@ -482,7 +478,6 @@ class TestSparseEdgeCases:
 
     def test_find_fuzzy_match_empty_vocab(self):
         """_find_fuzzy_match with empty vocab returns None (line 307)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         # Don't fit - vocab is empty
@@ -494,7 +489,6 @@ class TestSparseEdgeCases:
 
     def test_vocab_growth_ratio_unfitted(self):
         """vocab_growth_ratio returns 0.0 when _initial_vocab_size is 0 (line 229)."""
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
         # Don't fit - _initial_vocab_size is 0
@@ -508,7 +502,6 @@ class TestSparseEdgeCases:
         This edge case happens when two different tokens map to the same
         vocabulary index (defensive code for malformed vocab state).
         """
-        from vector_core.embeddings.sparse import SparseVectorizer
 
         vectorizer = SparseVectorizer()
 
@@ -550,7 +543,11 @@ def _reference_fuzzy_match(
     for candidate in vocab:
         if abs(len(candidate) - len(token)) > 2:
             continue
-        score = levenshtein_similarity(token, candidate)
+        shorter = min(len(candidate), len(token))
+        distance = OSA.distance(token, candidate)
+        if shorter < 5 or distance > (1 if shorter < 9 else 2):
+            continue
+        score = 1.0 - distance / max(len(candidate), len(token))
         if score > best_score and score >= threshold:
             best_score = score
             best_match = candidate
@@ -570,8 +567,8 @@ class TestFuzzyMatchSemantics:
 
     def test_score_equal_to_threshold_matches(self):
         vectorizer = SparseVectorizer()
-        vectorizer._vocab = {"abcdefxy": 0}
-        assert vectorizer._find_fuzzy_match("abcdefgh", 0.75) == ("abcdefxy", 0.75)
+        vectorizer._vocab = {"abcdefghxy": 0}
+        assert vectorizer._find_fuzzy_match("abcdefghij", 0.8) == ("abcdefghxy", 0.8)
 
     def test_prebuilt_candidates_give_same_result(self):
         vectorizer = SparseVectorizer()
@@ -590,7 +587,7 @@ class TestFuzzyMatchSemantics:
         for _ in range(20):
             vocab: dict[str, int] = {}
             for _ in range(rng.randint(10, 120)):
-                word = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 9)))
+                word = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 12)))
                 vocab.setdefault(word, len(vocab))
             vectorizer._vocab = vocab
             for _ in range(50):

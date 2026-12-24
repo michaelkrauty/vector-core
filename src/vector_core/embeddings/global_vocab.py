@@ -2,7 +2,7 @@
 
 Enables comparable sparse scores across codebases by:
 - Maintaining a single global vocabulary (token -> index mapping)
-- Storing TF-only vectors in documents
+- Storing BM25 term-frequency weights in documents, without IDF
 - Computing IDF at query time from global corpus statistics
 """
 
@@ -12,17 +12,19 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from vector_core.embeddings.sparse import SparseVector
+from vector_core.config import finite_number
+from vector_core.embeddings.sparse import SparseVector, bm25_weight
 from vector_core.embeddings.tokenization import (
-    CAMEL_CASE_PATTERN,
     DEFAULT_STOP_TOKENS,
-    IDENTIFIER_PATTERN,
     FuzzyCandidateIndex,
+    correctable_tokens,
+    default_tokenize,
+    former_tokens,
 )
 from vector_core.settings import settings
 from vector_core.utils.locking import file_lock
@@ -34,9 +36,27 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 SQLITE_MAX_INTEGER = 2**63 - 1
 
-# Bound on tokens per contribution lookup, to stay clear of SQLite's limit on
-# bound parameters while keeping the number of round trips small.
+# Bound on tokens per lookup, to stay clear of SQLite's limit on bound
+# parameters while keeping the number of round trips small.
 _CONTRIBUTION_QUERY_BATCH = 500
+
+
+def average_document_length(conn: sqlite3.Connection) -> float:
+    """Mean number of distinct tokens per document, or 0.0 while it is unknown.
+
+    Codebases without a current total are left out, and so is every one in a
+    database that no current release has opened for writing yet.
+    """
+    try:
+        length, documents = conn.execute(
+            "SELECT TOTAL(total_length), TOTAL(doc_count) FROM codebase_doc_counts "
+            "WHERE length_updated = last_updated"
+        ).fetchone()
+    except sqlite3.OperationalError as error:
+        if "no such column" not in str(error):
+            raise
+        return 0.0
+    return length / documents if documents else 0.0
 
 
 class GlobalVocabulary(ThreadSafeSQLiteStore):
@@ -46,8 +66,13 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
     Key design principles:
     - Append-only vocabulary indices (tokens never change index once assigned)
     - Per-codebase contribution tracking for clean removal
-    - TF-only document vectors, IDF computed at query time
+    - BM25 document vectors (TF and length only), IDF computed at query time
     - Thread-safe with per-thread connections (via ThreadSafeSQLiteStore)
+
+    A document's length is its number of distinct tokens. Registration records
+    each document as a token set, so the lengths of a codebase always add up to
+    its document frequencies, also after incremental updates and in databases
+    from releases that did not record lengths.
 
     Usage:
         # Preferred: Use singleton for shared vocabulary
@@ -112,6 +137,9 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         stop_tokens: set[str] | None = None,
         cache_ttl: float | None = None,
         synchronous: str = "NORMAL",
+        *,
+        bm25_k1: float | None = None,
+        bm25_b: float | None = None,
     ):
         """
         Initialize global vocabulary.
@@ -125,11 +153,21 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                        Lower values improve consistency when multiple servers share the DB.
             synchronous: SQLite durability mode. Use ``FULL`` when coordinating
                          this database with an external write-ahead intent.
+            bm25_k1: How slowly repeated terms saturate in document vectors.
+                     Default: settings.bm25_k1 (1.2).
+            bm25_b: How strongly document vectors discount length, from 0 (not at
+                    all) to 1. Default: settings.bm25_b (0.75).
         """
         db_path = db_path or (settings.cache_dir / "global_vocabulary.db")
         super().__init__(db_path, config=SQLiteConfig(synchronous=synchronous))
         self.min_token_length = min_token_length
         self.stop_tokens = stop_tokens if stop_tokens is not None else DEFAULT_STOP_TOKENS
+        self.bm25_k1 = finite_number(
+            "bm25_k1", bm25_k1 if bm25_k1 is not None else settings.bm25_k1
+        )
+        self.bm25_b = finite_number(
+            "bm25_b", bm25_b if bm25_b is not None else settings.bm25_b, maximum=1
+        )
 
         # In-memory caches (refreshed from DB as needed)
         self._vocab_cache: dict[str, int] | None = None
@@ -176,12 +214,16 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             "CREATE INDEX IF NOT EXISTS idx_contrib_codebase ON codebase_contributions(codebase_id)"
         )
 
-        # Codebase document counts
+        # Codebase document counts and summed document lengths. The sum is current
+        # while length_updated equals last_updated, the only one of the two that
+        # releases without document lengths write.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS codebase_doc_counts (
                 codebase_id TEXT PRIMARY KEY,
                 doc_count INTEGER NOT NULL,
-                last_updated REAL NOT NULL
+                last_updated REAL NOT NULL,
+                total_length INTEGER,
+                length_updated REAL
             )
         """)
 
@@ -214,6 +256,48 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                 f"({SCHEMA_VERSION}). Please update vector-core."
             )
         # Future: add migration logic here if db_version < SCHEMA_VERSION
+        if self._lacks_lengths(conn):
+            try:
+                with file_lock(self.db_path, timeout=5.0), self._conn_lock, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._fill_lengths(conn)
+            except (TimeoutError, sqlite3.OperationalError):
+                # Only length normalization needs them, and the next write or open retries.
+                logger.debug("Vocabulary is busy; document lengths stay unknown", exc_info=True)
+
+    @staticmethod
+    def _lacks_lengths(conn: sqlite3.Connection) -> bool:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(codebase_doc_counts)")}
+        return (
+            "length_updated" not in columns
+            or conn.execute(
+                "SELECT 1 FROM codebase_doc_counts WHERE length_updated IS NOT last_updated LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _fill_lengths(conn: sqlite3.Connection, *, recompute: bool = False) -> None:
+        """Record missing document-length totals, within the caller's write transaction.
+
+        Older releases sharing the database ignore the extra columns, but would
+        refuse a newer schema version, so that stays the same. The total of a
+        codebase they write is out of date, and is replaced here.
+        ``recompute`` also replaces the totals that are current.
+        """
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(codebase_doc_counts)")}
+        for column, kind in (("total_length", "INTEGER"), ("length_updated", "REAL")):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE codebase_doc_counts ADD COLUMN {column} {kind}")
+        conn.execute(
+            """
+            UPDATE codebase_doc_counts SET length_updated = last_updated, total_length = (
+                SELECT CAST(TOTAL(doc_freq) AS INTEGER) FROM codebase_contributions
+                WHERE codebase_contributions.codebase_id = codebase_doc_counts.codebase_id
+            ) WHERE length_updated IS NOT last_updated OR ?
+            """,
+            (recompute,),
+        )
 
     def _clear_caches_locked(self) -> None:
         """Drop every in-memory cache. The caller must hold _cache_lock."""
@@ -306,6 +390,11 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             return total
 
     @property
+    def average_length(self) -> float:
+        """Mean number of distinct tokens per registered document; 0.0 if unknown."""
+        return average_document_length(self._get_conn())
+
+    @property
     def vocab_size(self) -> int:
         """Total unique tokens in vocabulary."""
         return len(self._get_vocab())
@@ -346,15 +435,50 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             raise KeyError(f"unknown vocabulary indices: {missing}")
         return {index: found[index] for index in unique_indices}
 
+    def vector_tokens(self, text: str, sparse_indices: Collection[int] | None) -> set[str] | None:
+        """
+        The tokens in the stored sparse vector of a document.
+
+        Args:
+            text: Text the vector was made from, or "" if it is not known
+            sparse_indices: Indices of the vector, or None if there is none
+
+        Returns:
+            Set of tokens, or None without a vector or if it is of another
+            vocabulary, such as one since deleted along with the cache directory
+        """
+        if sparse_indices is None:
+            return None
+        try:
+            tokens = set(self.get_tokens_by_indices(list(sparse_indices)).values())
+        except KeyError:
+            return None
+        # Indices of another vocabulary mean other words here.
+        if text and not tokens <= {*self.tokenize(text), *former_tokens(text)}:
+            return None
+        return tokens
+
+    def registered_tokens(self, text: str, sparse_indices: Collection[int] | None) -> set[str]:
+        """
+        The tokens a stored document was registered with, for retiring or replacing it.
+
+        They are those of its stored sparse vector, since an earlier release may
+        have split the text differently. Removing the tokens of today's split
+        instead would leave the old ones counted for good.
+
+        Args:
+            text: Text of the document, which decides if its vector cannot
+            sparse_indices: See vector_tokens()
+
+        Returns:
+            Set of tokens, for update_codebase_incremental() or register_codebase()
+        """
+        tokens = self.vector_tokens(text, sparse_indices)
+        return set(self.tokenize(text)) if tokens is None else tokens
+
     def tokenize(self, text: str) -> list[str]:
         """
-        Tokenize text for sparse vectorization.
-
-        Handles:
-        - camelCase splitting (getUserData -> get, user, data)
-        - snake_case splitting (get_user_data -> get, user, data)
-        - Stop word filtering
-        - Minimum length filtering
+        Tokenize text for sparse vectorization (see default_tokenize).
 
         Args:
             text: Text to tokenize
@@ -362,31 +486,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         Returns:
             List of normalized tokens
         """
-        # Split on non-alphanumeric, keeping underscores
-        raw_tokens = IDENTIFIER_PATTERN.findall(text)
-
-        tokens = []
-        for token in raw_tokens:
-            # Split camelCase: getUserData -> get, User, Data
-            parts = CAMEL_CASE_PATTERN.findall(token)
-            if parts:
-                tokens.extend(parts)
-            else:
-                # snake_case or single word
-                tokens.extend(token.split("_"))
-
-        # Normalize and filter
-        result = []
-        for token in tokens:
-            normalized = token.lower()
-            if (
-                len(normalized) >= self.min_token_length
-                and normalized not in self.stop_tokens
-                and not normalized.isdigit()
-            ):
-                result.append(normalized)
-
-        return result
+        return default_tokenize(text, self.min_token_length, self.stop_tokens)
 
     def _get_next_index(self, conn: sqlite3.Connection) -> int:
         """Get the next available vocabulary index."""
@@ -506,6 +606,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                 # Begin transaction BEFORE any writes
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    self._fill_lengths(conn)
                     self._validate_total_doc_count(conn, codebase_id, doc_count)
                     # Remove old contribution if exists (within transaction)
                     self._remove_codebase_contribution(conn, codebase_id)
@@ -514,8 +615,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     next_idx = self._get_next_index(conn)
 
                     # Get existing vocab (fresh read within transaction)
-                    cursor = conn.execute("SELECT token FROM vocabulary")
-                    existing_tokens = {row[0] for row in cursor.fetchall()}
+                    existing_tokens = self._lookup(conn, new_doc_freq)
 
                     # Add new tokens to vocabulary
                     for token in new_doc_freq:
@@ -544,10 +644,12 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     )
 
                     # Update doc count
+                    total_length = min(sum(new_doc_freq.values()), SQLITE_MAX_INTEGER)
                     conn.execute(
                         """INSERT OR REPLACE INTO codebase_doc_counts
-                        (codebase_id, doc_count, last_updated) VALUES (?, ?, ?)""",
-                        (codebase_id, doc_count, now),
+                        (codebase_id, doc_count, last_updated, total_length, length_updated)
+                        VALUES (?, ?, ?, ?, ?)""",
+                        (codebase_id, doc_count, now, total_length, now),
                     )
 
                     conn.commit()
@@ -716,6 +818,25 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             found.update(cursor.fetchall())
         return found
 
+    @staticmethod
+    def _lookup(conn: sqlite3.Connection, tokens: Collection[str]) -> dict[str, tuple[int, int]]:
+        """Index and document frequency of each of these tokens that is known.
+
+        A few primary-key reads instead of loading the whole vocabulary.
+        """
+        found: dict[str, tuple[int, int]] = {}
+        ordered = list(tokens)
+        for start in range(0, len(ordered), _CONTRIBUTION_QUERY_BATCH):
+            batch = ordered[start : start + _CONTRIBUTION_QUERY_BATCH]
+            placeholders = ",".join("?" * len(batch))
+            rows = conn.execute(
+                "SELECT token, idx, doc_freq FROM vocabulary "  # noqa: S608
+                f"WHERE token IN ({placeholders})",
+                batch,
+            )
+            found.update((token, (idx, doc_freq)) for token, idx, doc_freq in rows)
+        return found
+
     def _warn_if_count_was_lost(self, conn: sqlite3.Connection, codebase_id: str) -> None:
         """Report a codebase holding contributions with no document count.
 
@@ -802,6 +923,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             with self._conn_lock:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    self._fill_lengths(conn)
                     current_row = conn.execute(
                         "SELECT doc_count FROM codebase_doc_counts WHERE codebase_id = ?",
                         (codebase_id,),
@@ -825,9 +947,8 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     # Get current max index (inside transaction for consistency)
                     next_idx = self._get_next_index(conn)
 
-                    # Get existing vocab (fresh read within transaction)
-                    cursor = conn.execute("SELECT token FROM vocabulary")
-                    existing_tokens = {row[0] for row in cursor.fetchall()}
+                    # Only the added tokens matter; this runs inside the writer transaction
+                    existing_tokens = self._lookup(conn, added_freq)
 
                     # Add new tokens to vocabulary
                     for token in added_freq:
@@ -873,7 +994,9 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
 
                     # Clean up zero-count contributions
                     conn.execute(
-                        "DELETE FROM codebase_contributions WHERE doc_freq <= 0",
+                        "DELETE FROM codebase_contributions "
+                        "WHERE codebase_id = ? AND doc_freq <= 0",
+                        (codebase_id,),
                     )
 
                     # Update doc count. A codebase that has never registered
@@ -887,14 +1010,22 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     # log((total + 1) / (df + 1)) + 1, so a negative total
                     # makes vectorize_query raise a math domain error for every
                     # codebase in the database, not just this one.
+                    length_change = max(
+                        min(sum(deltas.values()), SQLITE_MAX_INTEGER), -SQLITE_MAX_INTEGER
+                    )
                     conn.execute(
                         """
-                        INSERT INTO codebase_doc_counts (codebase_id, doc_count, last_updated)
-                        VALUES (?, MAX(?, 0), ?)
+                        INSERT INTO codebase_doc_counts
+                            (codebase_id, doc_count, last_updated, total_length, length_updated)
+                        VALUES (?, MAX(?, 0), ?, MAX(?, 0), ?)
                         ON CONFLICT(codebase_id) DO UPDATE
-                        SET doc_count = MAX(doc_count + ?, 0), last_updated = ?
+                        SET doc_count = MAX(doc_count + ?, 0), last_updated = ?,
+                            total_length = MAX(total_length + ?, 0), length_updated = ?
                         """,
-                        (codebase_id, net_doc_change, now, net_doc_change, now),
+                        (
+                            *(codebase_id, net_doc_change, now, length_change, now),
+                            *(net_doc_change, now, length_change, now),
+                        ),
                     )
 
                     conn.commit()
@@ -920,47 +1051,46 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         self._invalidate_cache()
         return new_tokens_count
 
-    def vectorize_document(self, text: str) -> SparseVector:
+    def vectorize_document(
+        self, text: str, *, bm25_k1: float | None = None, bm25_b: float | None = None
+    ) -> SparseVector:
         """
-        Create TF-only sparse vector for a document.
+        Create the sparse vector of a document, with BM25 weights but no IDF.
 
         IMPORTANT: Call register_codebase() BEFORE vectorizing documents to ensure
         all tokens are in the vocabulary. Tokens not in vocabulary are ignored.
 
-        Documents store term frequency only - IDF applied at query time.
+        Weights cover term frequency and document length, relative to the
+        average over every registered codebase. IDF is applied at query time.
 
         Args:
             text: Document text to vectorize
+            bm25_k1: Override of this vocabulary's term saturation
+            bm25_b: Override of this vocabulary's length normalization
 
         Returns:
-            SparseVector with TF weights (empty if no tokens match vocabulary)
+            SparseVector with BM25 weights (empty if no tokens match vocabulary)
         """
-        tokens = self.tokenize(text)
-        if not tokens:
+        k1 = finite_number("bm25_k1", self.bm25_k1 if bm25_k1 is None else bm25_k1)
+        b = finite_number("bm25_b", self.bm25_b if bm25_b is None else bm25_b, maximum=1)
+        counts = Counter(self.tokenize(text))
+        if not counts:
             return SparseVector(indices=[], values=[])
 
-        vocab = self._get_vocab()
-        tf = Counter(tokens)
-
-        indices = []
-        values = []
-
-        for token, count in tf.items():
-            if token in vocab:
-                idx = vocab[token]
-                # TF with log normalization: 1 + log(count)
-                tf_weight = 1 + math.log(count) if count > 0 else 0
-                indices.append(idx)
-                values.append(tf_weight)
-
-        # Sort by index for Qdrant
-        if indices:
-            pairs = sorted(zip(indices, values, strict=True))
-            sorted_indices, sorted_values = zip(*pairs, strict=True)
-            indices = list(sorted_indices)
-            values = list(sorted_values)
-
-        return SparseVector(indices=indices, values=values)
+        with self._cache_lock:
+            vocab = None if self._is_cache_expired() else self._vocab_cache
+        if vocab is None:
+            # Loading the whole vocabulary would only pay off if it stayed cached.
+            found = self._lookup(self._get_conn(), counts)
+            vocab = {token: idx for token, (idx, _) in found.items()}
+        average = self.average_length
+        return SparseVector.from_weights(
+            {
+                vocab[token]: bm25_weight(count, len(counts), average, k1, b)
+                for token, count in counts.items()
+                if token in vocab
+            }
+        )
 
     def vectorize_query(
         self,
@@ -976,8 +1106,9 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
 
         A query token found in the vocabulary is used as is, even when no
         stored document contains it any more. With fuzzy enabled, any other
-        token is matched to the closest token that stored documents contain
-        (see _find_fuzzy_match), and its weight is discounted by the similarity.
+        token that may be misspelt (see correctable_tokens) is matched to the
+        closest token that stored documents contain (see _find_fuzzy_match),
+        and its weight is discounted by the similarity.
 
         Args:
             query: Query text
@@ -987,59 +1118,30 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         Returns:
             SparseVector with IDF weights
         """
-        tokens = self.tokenize(query)
+        tokens = set(self.tokenize(query))
         if not tokens:
             return SparseVector(indices=[], values=[])
 
-        vocab = self._get_vocab()
-        doc_freq = self._get_doc_freq()
+        known = self._lookup(self._get_conn(), tokens)
         total = self.total_docs
 
-        # Deduplicate by both token AND index
-        seen_tokens: set[str] = set()
-        seen_indices: set[int] = set()
-        indices: list[int] = []
-        values: list[float] = []
-        # Fetched on the first unknown token and reused for the rest of the query.
-        fuzzy_candidates: FuzzyCandidateIndex | None = None
+        def idf(doc_freq: int) -> float:
+            # With smoothing: log((N + 1) / (df + 1)) + 1. The two are read
+            # separately, so N may lag behind a registration that raised df.
+            return math.log((max(total, doc_freq) + 1) / (doc_freq + 1)) + 1
 
-        for token in tokens:
-            if token in seen_tokens:
-                continue
-            seen_tokens.add(token)
-
-            matched_token = None
-            similarity = 1.0
-
-            if token in vocab:
-                matched_token = token
-            elif fuzzy:
-                if fuzzy_candidates is None:
-                    fuzzy_candidates = self._fuzzy_candidates(vocab, doc_freq)
-                matched_token, similarity = fuzzy_candidates.best_match(token, fuzzy_threshold)
-
-            if matched_token:
-                idx = vocab[matched_token]
-                if idx in seen_indices:
-                    continue
-                seen_indices.add(idx)
-
-                # IDF with smoothing: log((N + 1) / (df + 1)) + 1
-                df = doc_freq.get(matched_token, 0)
-                idf = math.log((total + 1) / (df + 1)) + 1
-                weight = idf * similarity  # Discount by fuzzy match quality
-
-                indices.append(idx)
-                values.append(weight)
-
-        # Sort by index (required by Qdrant)
-        if indices:
-            pairs = sorted(zip(indices, values, strict=True))
-            sorted_indices, sorted_values = zip(*pairs, strict=True)
-            indices = list(sorted_indices)
-            values = list(sorted_values)
-
-        return SparseVector(indices=indices, values=values)
+        weights = {idx: idf(doc_freq) for idx, doc_freq in known.values()}
+        if fuzzy and (misspelt := correctable_tokens(query, tokens, known)):
+            # Only fuzzy matching needs the whole vocabulary.
+            vocab, frequencies = self._get_vocab(), self._get_doc_freq()
+            candidates = self._fuzzy_candidates(vocab, frequencies)
+            for token in misspelt:
+                match, similarity = candidates.best_match(token, fuzzy_threshold)
+                if match is not None:
+                    # Discounted by match quality; an exact match keeps its full weight
+                    weight = idf(frequencies.get(match, 0)) * similarity
+                    weights[vocab[match]] = max(weight, weights.get(vocab[match], 0.0))
+        return SparseVector.from_weights(weights)
 
     def _fuzzy_candidates(
         self,
@@ -1076,13 +1178,10 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         threshold: float = 0.75,
     ) -> tuple[str | None, float]:
         """
-        Find the closest live vocabulary token using Levenshtein similarity.
+        Find the closest live vocabulary token (see FuzzyCandidateIndex.best_match).
 
-        Only tokens with doc_freq > 0 are candidates. Every candidate within
-        two characters of the token's length is scored with
-        levenshtein_similarity; the highest similarity that is at least
-        threshold wins, and ties go to the candidate that comes first in
-        vocab's iteration order.
+        Only tokens with doc_freq > 0 are candidates, and ties go to the
+        candidate that comes first in vocab's iteration order.
 
         Args:
             token: Token to match
@@ -1108,7 +1207,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         return [row[0] for row in cursor.fetchall()]
 
     def rebuild_aggregate_doc_frequencies(self) -> None:
-        """Make every global frequency equal the sum of codebase contributions.
+        """Make every global frequency and length equal the sum of codebase contributions.
 
         This repairs historical residue that is not attributable to any current
         contribution. Vocabulary token IDs remain untouched, so persisted sparse
@@ -1147,6 +1246,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                         """
                     )
                     conn.execute("DROP TABLE temp.aggregate_doc_freq")
+                    self._fill_lengths(conn, recompute=True)
                     conn.commit()
                 except sqlite3.Error:
                     conn.rollback()

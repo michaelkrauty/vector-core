@@ -11,7 +11,7 @@ import pytest
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct, SparseVector
 
-from vector_core import cli
+from vector_core import cli, cli_commands
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingModalityError
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.media import (
@@ -241,6 +241,25 @@ async def test_multimodal_to_multimodal_reembeds_from_the_store(storage, isolate
     assert len(media_urls(again)) == 2
 
 
+async def test_dormant_count_includes_media_added_during_the_build(storage, isolated, monkeypatch):
+    sha, _ = await seed(storage, isolated)
+    original = migration._copy_points
+    added = [5, 4]  # One after the build, and one after the pass that precedes the lock
+
+    async def copy(*args, **kwargs):
+        stats = await original(*args, **kwargs)
+        if added:
+            await put(storage, "corpus", media_point(added.pop(), sha))
+        return stats
+
+    monkeypatch.setattr(migration, "_copy_points", copy)
+    result = await run_embedding_migration(storage, "corpus", embedder("T", image=False), text)
+    points = await records(storage, result.target_collection)
+    for point_id in (2, 3, 4, 5):
+        assert_dormant(points[point_id], sparse=point_id != 3)
+    assert (result.embedded_sources, result.dormant_sources) == (1, 4)
+
+
 async def test_text_only_target_keeps_media_dormant_then_revives_it(storage, isolated):
     await seed(storage, isolated)
     await run_embedding_migration(storage, "corpus", embedder("A"), text)
@@ -405,7 +424,7 @@ def test_media_gc_keeps_blobs_of_retained_generations(
         if name != "recent":
             os.utime(isolated.path_for(sha), (old_time, old_time))
     storage.close = AsyncMock()  # type: ignore[method-assign]
-    monkeypatch.setattr(cli, "QdrantStorage", lambda **kwargs: storage)
+    monkeypatch.setattr(cli_commands, "QdrantStorage", lambda **kwargs: storage)
     argv = ["media", "gc", "--json", "--data-dir", str(tmp_path / "data")]
 
     assert cli.main(argv) == 0

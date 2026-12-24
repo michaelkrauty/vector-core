@@ -1,5 +1,65 @@
 # Changelog
 
+## [2.0.0] - 2026-12-23
+
+Embedding fingerprints are unchanged, so no index is embedded again. Existing indexes keep working, but their keyword vectors gain the new tokens and weights only when their documents are indexed again, for example with `index_all(force=True)`. Processes still running 1.14 can share the vocabulary, caches and databases during the upgrade.
+
+### Breaking changes
+
+- Hybrid search with equal weights needs Qdrant 1.16 or later, the first release with a configurable RRF constant. Its scores now follow the documented formula, as those for unequal weights already did, so they are much smaller than before.
+- `GlossaryToolHelper` and the module `vector_core.glossary.tools` are gone. Use `GlossaryStore` and `GlossaryIndexer`.
+- The default settings are read when they are first used instead of on import, so that is when a wrong environment variable raises its error.
+- An embedding request that fails because the service is unavailable raises `EmbeddingUnavailableError` once its retry budget is spent, and so does a server error that opens the circuit breaker. It is a `CircuitBreakerOpenError`, and so still an `EmbeddingServiceError`, but handlers for the former now also see the first failures of an outage.
+- Document embedding requests retry for up to ten minutes instead of three attempts. A caller that makes someone wait for a single write, or holds a lock meanwhile, should pass a shorter `retry_timeout`.
+- `GlossaryIndexer.index_all()` skips unchanged entries whose stored points are intact, and returns the number it indexed, unless called with `force=True`, which also deletes the points of entries no longer in the store.
+- `vector-core-embed` no longer accepts abbreviated options, such as `--app` for `--apply`. Arguments and configuration that cannot work exit with 2 even if only noticed later, and with `--json` every error is an `{"error": {"code", "message"}}` object on stdout. A problem with the environment, the config file or a profile has the code `config_error`, and leaves `--help` and `--version` working.
+
+### Added
+
+- `vector_core.cli_utils`, conventions for command line tools built on this library: `run_cli` and `handle_broken_pipe`, `sanitize_terminal_text`, `emit_json`, `emit_error`, `make_error_payload`, `extract_error_info`, `make_list_envelope`, `warn_truncated` and `suggest_command`. Importing it loads only the standard library.
+- MCP helpers. `mcp_error_result` builds a tool result that clients recognize as a failure, `wrap_mcp_error_envelope` turns the error dicts a tool returns into such results without hiding its signature, and `strip_tool_schema_titles` removes the titles Pydantic generates from every tool schema while keeping parameters named `title`.
+- `embedding_document_retry_timeout_seconds` (600) and `embedding_query_retry_timeout_seconds` (5) bound how long requests keep retrying, as settings, profile keys and client arguments. Indexing and migrations now outlast a backend restart, while a query fails soon enough to fall back to keyword search. Waits grow from 1 to 30 seconds, and connecting is given up after 5 seconds.
+- `retry_timeout`, an argument of every embedding method, `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`, replaces that budget for one call.
+- `bm25_k1` (1.2) and `bm25_b` (0.75), as settings, arguments of `GlobalVocabulary` and overrides of `vectorize_document`.
+- `GlobalVocabulary.registered_tokens()`, `QdrantStorage.scroll_records()` and `vector_core.storage.sparse_indices()` tell an indexer which tokens a stored document was counted with. An indexer that updates the vocabulary incrementally needs them for documents indexed by 1.x, whose names were split differently. `FactIndexer` uses them.
+- `vector-core-embed` has `--version` and `-q`/`--quiet`, and accepts `--json` before the subcommand too.
+- Migration plans count sources with damaged fragment groups (`invalid_lineage_sources`) or without a sparse vector (`missing_sparse_sources`) and orphaned fragments, and `MigrationPlan.blockers` says what would keep the result from being published. Plans and builds warn about it at once instead of failing after the last document.
+- `FactIndexer.index_all()` reports how many facts `failed`. They keep the points of an earlier run, also when it was their text that could not be tokenized.
+
+### Changed
+
+Search quality:
+
+- Document vectors for keyword search use BM25 weights, which limit the effect of repeated terms and discount long documents. The vocabulary database gains two columns for document lengths, filled from what it already records.
+- Identifiers are indexed whole as well as in parts, so a document with the exact name scores for it on top of its parts. Capitalized and alphanumeric names such as `MAX_RETRIES`, `RTX3090`, `LLMs`, `k8s` and `http2` are no longer cut short or dropped.
+- Misspelled query words also match when two adjacent letters are swapped (`cahce`). Words under five letters and names with digits or underscores must match exactly, and words under nine letters within one edit, so an unknown `cron` no longer finds `crown`.
+- Results with equal scores come in a stable order, and hybrid search reads at least `limit` candidates from each side, so a limit above 50 is no longer cut short.
+
+Speed:
+
+- `import vector_core` and its packages load their contents, the settings included, on first use, and `vector-core-embed --help` loads no backend.
+- Binding to a ready index no longer sends a probe if the dimension is configured, and the tokenizer file is parsed only for a text long enough to need it. What the tokenizer adds to every text is measured once and remembered next to the embedding cache.
+- Query embeddings are kept in the persistent cache too, under hashed keys, so a new process can reuse them. The text of a query is not stored. In memory the least recently used entry is evicted, and different queries no longer wait for each other.
+- A query looks up only its own words in the vocabulary, which is loaded only to correct a misspelled one, incremental vocabulary updates read only the words they add, and a query waiting for a request slot checks for one every 5 ms.
+- Hybrid search with unequal weights or grouping fetches the payloads of its final results only, and leaves out any that no longer match by then. `ensure_payload_indexes` sends requests only for indexes that are missing or declared differently.
+- Migrations embed `batch_size * concurrency` sources together by default, read sources in larger pages without their dense vectors, and before taking the collection lock catch up with writers and build the payload indexes, so writers wait only briefly.
+- `FileDiscovery` walks directories with far fewer system calls, `detect_changes_fast` reads only files that may have changed, and deleting a fact or following the fact graph uses an index.
+
+### Fixed
+
+- A failed batch no longer discards the vectors of batches that had completed, nor leaves the other requests of the same call running. This holds for `embed_all`, with a configured or detected dimension, and for multimodal inputs.
+- Connections that break during a request (`httpx.NetworkError`, `httpx.RemoteProtocolError`) are retried.
+- Reconnecting to Qdrant no longer closes the connection under requests that are still running, and `QdrantStorage.close()` also closes the connections it replaced.
+- Hybrid search applies its two weights exactly. It used to take them as equal if they differed by less than 0.001, whatever the ratio of small ones.
+- Closing an `EmbeddingClient`, or losing its persistent cache, while another call was using that cache could crash the interpreter.
+- A write to the fact, glossary or hash registry database that times out waiting for a lock is rolled back. It used to leave the connection in an unfinished transaction, which could make its later writes fail.
+- Filters in `FactStore.query()` and `list_summaries()` compare lowercase forms of all letters instead of only ASCII ones.
+- `FactIndexer.index_all()` indexes facts again that were modified since their point was written, which now includes a change in the status of a source, and stops at an outage instead of waiting it out for every fact. It also replaces keyword vectors that refer to a vocabulary deleted since, along with the cache directory.
+- `FactStore.update_source_status()` with an empty `content_hash` no longer changes every source, and no other process can change a fact while `FactStore.update()` checks and writes it.
+- Deleting a fact or glossary entry from the index no longer deletes points of other types that refer to it in a shared collection.
+- Overwriting a key in a full `TTLCache` no longer evicts other entries.
+- Errors no longer show API keys or the credentials in a URL, whether they concern settings, arguments or a failed embedding request.
+
 ## [1.14.0] - 2026-12-22
 
 ### Added

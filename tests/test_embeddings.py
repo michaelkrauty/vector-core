@@ -1,11 +1,14 @@
 """Tests for EmbeddingClient."""
 
+import asyncio
+import time as time_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
 from vector_core.embeddings.client import (
+    CircuitBreakerOpenError,
     EmbeddingClient,
     EmbeddingInputRejectedError,
     EmbeddingServiceError,
@@ -391,7 +394,6 @@ class TestClientLifecycle:
     @pytest.mark.asyncio
     async def test_close_cleans_up(self):
         """close() cleans up HTTP client."""
-        import asyncio
 
         client = EmbeddingClient()
 
@@ -619,7 +621,6 @@ class TestEmbedSingleCachedRaceCondition:
 
         with patch.object(client, "embed_single", side_effect=mock_embed_single):
             # Call twice with same text - second should use cache
-            import asyncio
 
             result1, result2 = await asyncio.gather(
                 client.embed_single_cached("same_text"),
@@ -633,7 +634,6 @@ class TestEmbedSingleCachedRaceCondition:
     @pytest.mark.asyncio
     async def test_cache_hit_after_lock_returns_cached_value(self):
         """Tests that cached value found after lock acquisition is returned (line 207)."""
-        import asyncio
 
         client = EmbeddingClient(dim=4)
 
@@ -718,8 +718,6 @@ class TestCircuitBreaker:
     @pytest.mark.asyncio
     async def test_circuit_opens_after_threshold_failures(self):
         """Circuit opens after 5 consecutive failures."""
-        from vector_core.embeddings.client import CircuitBreakerOpenError
-
         client = EmbeddingClient(dim=4)
         client._circuit_threshold = 3  # Lower threshold for faster testing
 
@@ -732,7 +730,7 @@ class TestCircuitBreaker:
             mock_get_client.return_value = mock_http
 
             # First 3 failures should raise EmbeddingServiceError
-            for i in range(3):
+            for _ in range(3):
                 with pytest.raises(EmbeddingServiceError):
                     await client.embed_batch(["test"])
 
@@ -775,8 +773,6 @@ class TestCircuitBreaker:
     @pytest.mark.asyncio
     async def test_circuit_half_open_allows_request(self):
         """After reset time, circuit enters half-open state allowing one request."""
-        import time as time_module
-
         client = EmbeddingClient(dim=4)
         client._circuit_threshold = 3
         client._circuit_reset_time = 0.1  # Short reset for testing

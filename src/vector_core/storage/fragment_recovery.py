@@ -36,6 +36,10 @@ class FragmentGroupRecoveryError(RuntimeError):
         )
 
 
+# Journal directories whose own entry this process has made durable
+_durable_directories: set[Path] = set()
+
+
 def _sync_directory(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -52,8 +56,12 @@ def _save_journal(
     introduced: list[Any],
 ) -> Path:
     directory = settings.cache_dir.resolve() / "embedding-fragment-recovery"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _sync_directory(directory.parent)
+    if not directory.is_dir():
+        _durable_directories.discard(directory)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory not in _durable_directories:
+        _sync_directory(directory.parent)
+        _durable_directories.add(directory)
     path = directory / f"{uuid4().hex}.json"
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:

@@ -97,7 +97,7 @@ class TestCodePayloads:
         """Should create code file payload."""
         payload = CodeFilePayload(
             path="src/main.py",
-            abs_path="/home/user/project/src/main.py",
+            abs_path="/workspace/project/src/main.py",
             language="python",
             file_hash="hash123",
             line_count=100,
@@ -112,7 +112,7 @@ class TestCodePayloads:
         """Should create code chunk payload."""
         payload = CodeChunkPayload(
             path="src/main.py",
-            abs_path="/home/user/project/src/main.py",
+            abs_path="/workspace/project/src/main.py",
             language="python",
             file_hash="hash123",
             chunk_type="function",

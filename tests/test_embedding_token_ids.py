@@ -260,6 +260,7 @@ async def test_retry_and_fallback_retain_ids_without_text_fallback(
             input_encoding="token_ids",
             tokenizer_path=tokenizer_path,
             document_prefix="word ",
+            document_retry_timeout=3.5,
         ),
         requests,
         failure=failure,

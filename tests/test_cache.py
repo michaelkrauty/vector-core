@@ -1,6 +1,7 @@
 """Tests for embedding cache."""
 
 import json
+import pickle
 import sqlite3
 import threading
 from unittest.mock import AsyncMock, MagicMock
@@ -145,15 +146,14 @@ class TestCacheGetSet:
 
         # Get first access time
         conn = sqlite3.connect(str(tmp_path / "cache.db"))
-        cursor = conn.execute("SELECT accessed_at FROM embeddings WHERE content_hash = ?", ("hash1",))
-        time1 = cursor.fetchone()[0]
+        select = "SELECT accessed_at FROM embeddings WHERE content_hash = 'hash1'"
+        time1 = conn.execute(select).fetchone()[0]
 
         # Access the entry
         cache.get("hash1")
 
         # Get updated access time
-        cursor = conn.execute("SELECT accessed_at FROM embeddings WHERE content_hash = ?", ("hash1",))
-        time2 = cursor.fetchone()[0]
+        time2 = conn.execute(select).fetchone()[0]
 
         conn.close()
 
@@ -398,7 +398,6 @@ class TestCorruptedEntryHandling:
 
     def test_corrupted_entry_deleted_and_returns_none(self, tmp_path):
         """Corrupted entries are deleted and return None (cache miss)."""
-        import pickle
 
         db_path = tmp_path / "cache.db"
         cache = EmbeddingCache(cache_path=db_path)

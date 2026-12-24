@@ -1,7 +1,7 @@
 """Hybrid point creation utilities for Qdrant indexers.
 
 Provides shared functionality for creating Qdrant points with dense + sparse
-vectors, used by MCP server indexers (mcp-notes, mcp-docs, mcp-codesearch).
+vectors, used by the indexers of notes, documents and code.
 """
 
 from typing import Any

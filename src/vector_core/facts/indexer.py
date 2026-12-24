@@ -6,7 +6,8 @@ provided at construction time to allow integration with existing collections.
 """
 
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections import defaultdict
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
@@ -16,14 +17,13 @@ from uuid import UUID
 
 from qdrant_client.models import (
     FieldCondition,
-    Filter,
     MatchValue,
     PayloadSchemaType,
-    PointStruct,
 )
 
-from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
+from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.errors import CircuitBreakerOpenError, EmbeddingServiceError
 from vector_core.facts.database import FactStore
 from vector_core.facts.models import Fact, SourceStatus
 from vector_core.storage.embedding_fragments import (
@@ -46,12 +46,19 @@ from vector_core.storage.qdrant import (
     QdrantStorage,
     generate_collection_name,
     generate_point_id,
+    sparse_indices,
 )
 
 logger = logging.getLogger(__name__)
 
 # Codebase ID for GlobalVocabulary registration
 FACTS_CODEBASE_ID = "facts"
+
+_FACT_POINTS = FieldCondition(key="type", match=MatchValue(value="fact"))
+
+
+def _point_id(fact_id: UUID | str) -> str:
+    return generate_point_id(f"fact:{fact_id}")
 
 
 def generate_fact_text(fact: Fact) -> str:
@@ -254,16 +261,17 @@ class FactIndexer:
         """Yield ``(fact, token_set)`` for every readable fact in the store.
 
         ``FactStore.iter_all()`` already skips facts that fail to load (deleted
-        or malformed rows); this additionally skips a fact whose text fails to
-        tokenize, so a single bad fact cannot abort indexing of the rest. A
-        failure of the underlying fact query itself still propagates.
+        or malformed rows). A fact whose text fails to tokenize has no tokens
+        here and fails again on its own when it is indexed, so it neither aborts
+        indexing of the rest nor passes for a deleted one. A failure of the
+        underlying fact query itself still propagates.
         """
         for fact in self.fact_store.iter_all():
             try:
                 tokens = set(self.global_vocab.tokenize(generate_fact_text(fact)))
             except Exception:
-                logger.warning("Skipping fact %s: tokenization failed", fact.id, exc_info=True)
-                continue
+                logger.warning("Tokenization of fact %s failed", fact.id, exc_info=True)
+                tokens = set()
             yield fact, tokens
 
     async def index_all(self, force: bool = False) -> dict:
@@ -274,10 +282,13 @@ class FactIndexer:
         Pass 2: Generate embeddings and sparse vectors, upsert to Qdrant
 
         Args:
-            force: If True, reindex all facts. If False, incremental update.
+            force: If True, reindex all facts and delete the points of facts no
+                longer in the store. If False, index only facts without a point
+                and facts modified since theirs was written.
 
         Returns:
-            dict with indexing results
+            dict with indexing results: ``total`` facts in the store, those
+            ``indexed`` and ``failed`` by this call, and ``last_indexed``
         """
         async with self._mutation_target() as collection:
             return await self._index_all(collection, force=force)
@@ -291,15 +302,16 @@ class FactIndexer:
         # their points hold; force mode reindexes every fact. None means the
         # scan failed: every fact is then reindexed, and which of them already
         # had points is unknown.
-        stored = {} if force else await self._scan_stored_facts(collection)
+        modified: dict[str, Any] = {}
+        stored = {} if force else await self._scan_stored_facts(collection, modified)
 
         # Read and tokenize the COMPLETE fact corpus BEFORE any destructive
         # delete. Two things must span every fact, not just the ones upserted:
-        #   * iter_all() — the previous list_summaries() call defaulted to
+        #   * iter_all(): the previous list_summaries() call defaulted to
         #     limit=50, so "index all facts" silently indexed only the 50
         #     most-recently-modified facts and left every older fact
         #     unsearchable by semantic fact search.
-        #   * tokens_per_doc — register_codebase() replaces the "facts"
+        #   * tokens_per_doc: register_codebase() replaces the "facts"
         #     codebase's entire vocabulary contribution, so it needs every
         #     fact's tokens for correct IDF statistics. Collecting tokens from
         #     only the incremental batch corrupted the vocabulary, dropping the
@@ -307,14 +319,19 @@ class FactIndexer:
         #     stored contribute the tokens their points hold, which a failed
         #     earlier write can leave behind the store's current text.
         # Reading before deleting means a corpus read failure leaves the
-        # existing index intact instead of emptying it. Mirrors
-        # NoteIndexer.index_all's two-pass pattern.
+        # existing index intact instead of emptying it.
         to_index: list[tuple[Fact, set[str]]] = []
         fact_ids: set[str] = set()
 
         for fact, tokens in self._iter_fact_tokens():
-            fact_ids.add(str(fact.id))
-            if stored is None or str(fact.id) not in stored:
+            fact_id = str(fact.id)
+            fact_ids.add(fact_id)
+            if (
+                stored is None
+                or fact_id not in stored
+                # A failed update leaves the previous point, and some have no stamp.
+                or modified.get(fact_id) != fact.modified.isoformat()
+            ):
                 to_index.append((fact, tokens))
         total_facts = len(fact_ids)
 
@@ -322,19 +339,21 @@ class FactIndexer:
         # vocabulary or indexing. Live facts keep their stored points until
         # their own replacement write lands, so an embedding outage cannot empty
         # the index and an aborted rebuild cannot leave stale points uncounted.
+        owned: dict[str, list[Any]] = {}
         if force:
             if not fact_ids:
                 await self._delete_all_fact_points(collection)
             else:
-                await self._delete_stale_facts(collection, fact_ids)
+                owned = await self._delete_stale_facts(collection, fact_ids)
 
         # Register the facts vocabulary from the complete corpus. This runs even
         # for an empty corpus, so deleting the last fact clears the stale facts
-        # contribution — otherwise GlobalVocabulary keeps a nonzero doc count and
+        # contribution. Otherwise GlobalVocabulary keeps a nonzero doc count and
         # skewed IDF, and index_fact() would not rebuild it on the next add.
         tokens_per_doc = [tokens for _fact, tokens in to_index]
+        unwritten = {str(fact.id): tokens for fact, tokens in to_index}
         if stored:
-            tokens_per_doc.extend(stored.values())
+            tokens_per_doc.extend(t for fact_id, t in stored.items() if fact_id not in unwritten)
         self.global_vocab.register_codebase(FACTS_CODEBASE_ID, tokens_per_doc)
 
         if total_facts == 0:
@@ -342,6 +361,7 @@ class FactIndexer:
             return {
                 "total": 0,
                 "indexed": 0,
+                "failed": 0,
                 "last_indexed": datetime.now(UTC).isoformat(),
             }
 
@@ -350,6 +370,7 @@ class FactIndexer:
             return {
                 "total": total_facts,
                 "indexed": 0,
+                "failed": 0,
                 "last_indexed": datetime.now(UTC).isoformat(),
             }
 
@@ -360,18 +381,24 @@ class FactIndexer:
         # stored; whatever remains when the pass ends, however it ends (a
         # skipped failure, an abort, cancellation), is retired again so the
         # contribution describes exactly the facts with stored points.
-        unwritten = {str(fact.id): tokens for fact, tokens in to_index}
         indexed_count = 0
+        written: set[Any] = set()
         try:
-            for fact, _tokens in to_index:
+            for position, (fact, _tokens) in enumerate(to_index, start=1):
                 try:
-                    await self._index_fact(
+                    written |= await self._index_fact(
                         fact,
                         collection,
+                        # A damaged point can have counted as this fact's, but be another's by now.
+                        replace=set(owned.get(str(fact.id), ())) - written,
                         on_commit=partial(unwritten.pop, str(fact.id), None),
-                        replace_malformed=force,
                     )
                     indexed_count += 1
+                except CircuitBreakerOpenError as e:
+                    # Every other fact would wait out the same outage in turn
+                    remaining = len(to_index) - position
+                    logger.error(f"Embedding unavailable, leaving out {remaining} more facts: {e}")
+                    break
                 except EmbeddingServiceError as e:
                     # Embedding service unavailable - log and continue with remaining facts
                     logger.error(f"Embedding failed for fact {fact.id}: {e}")
@@ -397,6 +424,7 @@ class FactIndexer:
         return {
             "total": total_facts,
             "indexed": indexed_count,
+            "failed": len(to_index) - indexed_count,
             "last_indexed": datetime.now(UTC).isoformat(),
         }
 
@@ -416,53 +444,64 @@ class FactIndexer:
     #    sharing the vocabulary database.
     #
     # Each fact is one vocabulary document, tokenized from
-    # ``generate_fact_text(fact)``: the text ``_index_fact`` stores in the
-    # canonical point's ``content``. The removal side reads that stored text
-    # back, so adding and retiring a fact tokenize the same text and repeated
-    # edits cannot leak document frequency. Derived fragments are dense slices
-    # of the same fact, not further documents.
+    # ``generate_fact_text(fact)``. The removal side reads its tokens back from
+    # the canonical point's sparse vector (see vector_tokens()), so adding
+    # and retiring a fact count the same tokens, whichever release indexed it,
+    # and repeated edits cannot leak document frequency. Derived fragments are
+    # dense slices of the same fact, not further documents.
     #
     # Hence the contribution describes the facts with a stored canonical point,
     # not the facts in the store: a fact whose write failed is not counted.
     # ------------------------------------------------------------------
 
     async def _stored_fact_tokens(
-        self, collection: str, fact_id: UUID | None = None
+        self,
+        collection: str,
+        fact_id: UUID | None = None,
+        *,
+        modified: dict[str, Any] | None = None,
     ) -> dict[str, set[str]]:
         """Token set of every fact with a stored canonical point, by fact id.
 
         Restricted to one fact when ``fact_id`` is given. A canonical point that
-        predates the current payload layout and holds no usable text still
-        counts as a stored fact, just one without tokens.
+        predates the current payload layout, and holds neither a sparse vector
+        nor usable text, still counts as a stored fact, just one without tokens.
+        ``modified`` receives the modification stamp each of those points was
+        written with.
         """
-        if fact_id is None:
-            condition = FieldCondition(key="type", match=MatchValue(value="fact"))
-        else:
-            condition = FieldCondition(key="fact_id", match=MatchValue(value=str(fact_id)))
-        payloads = await self.storage.scroll_points(
-            collection,
-            filter_conditions=[condition],
-            # fact_id keeps the projection non-empty for a point without
-            # content; scroll_points drops points whose payload comes back empty.
-            payload_fields=["fact_id", "content", FRAGMENT_KEY],
-            max_results=0,
-        )
+        conditions = [_FACT_POINTS]
+        if fact_id is not None:
+            conditions.append(FieldCondition(key="fact_id", match=MatchValue(value=str(fact_id))))
         stored: dict[str, set[str]] = {}
-        for payload in payloads:
+        async for record in self.storage.scroll_records(
+            collection,
+            conditions,
+            payload_fields=["fact_id", "content", "modified", FRAGMENT_KEY],
+            with_vectors=["sparse"],
+        ):
+            payload = record.payload or {}
             stored_id = payload.get("fact_id")
+            if not isinstance(stored_id, str):
+                continue
+            written = payload.get("modified")
             try:
                 derived = is_derived_fragment(payload)
             except ValueError:
-                # Broken lineage is never source text; one damaged point must
-                # not block accounting for every other fact.
-                logger.warning(f"Ignoring fact point with a malformed fragment marker: {stored_id}")
+                # One damaged point must not block accounting for every other fact.
+                logger.warning(f"Fact point with a malformed fragment marker: {stored_id}")
+                derived = record.id != _point_id(stored_id)
+                written = None  # Not intact, so not up to date either
+            if derived:
                 continue
-            if derived or not isinstance(stored_id, str):
-                continue
-            tokens = stored.setdefault(stored_id, set())
-            text = payload.get("content")
-            if isinstance(text, str):
-                tokens.update(self.global_vocab.tokenize(text))
+            content = payload.get("content")
+            text = content if isinstance(content, str) else ""
+            tokens = self.global_vocab.vector_tokens(text, sparse_indices(record))
+            if tokens is None:
+                tokens = set(self.global_vocab.tokenize(text))
+                written = None  # Keyword search cannot find it, so it is not up to date.
+            if modified is not None:
+                modified[stored_id] = written
+            stored.setdefault(stored_id, set()).update(tokens)
         return stored
 
     async def _indexed_token_set(self, fact_id: UUID, collection: str) -> tuple[bool, set[str]]:
@@ -487,10 +526,12 @@ class FactIndexer:
         except Exception as e:
             logger.warning(f"Failed to rebuild the facts vocabulary contribution: {e}")
 
-    async def _scan_stored_facts(self, collection: str) -> dict[str, set[str]] | None:
+    async def _scan_stored_facts(
+        self, collection: str, modified: dict[str, Any] | None = None
+    ) -> dict[str, set[str]] | None:
         """``_stored_fact_tokens`` for index_all: None if the points could not be read."""
         try:
-            return await self._stored_fact_tokens(collection)
+            return await self._stored_fact_tokens(collection, modified=modified)
         except QdrantConnectionError:
             # Collection may not exist yet - index every fact
             logger.debug("Collection not found, starting fresh index")
@@ -512,12 +553,11 @@ class FactIndexer:
         """Retire facts ``index_all`` registered but left without a stored point.
 
         A fact that was not written keeps what it had before the pass, as a
-        failed write restores the previous group. Incremental mode only writes
-        facts without a point, so ``stored_before`` already shows none of these
-        has one. In force mode, or when the incremental scan failed, it is None
-        and the points are read back: a fact that kept its point swaps back to
-        the tokens that point holds. A failed read or vocabulary write is
-        logged, not raised.
+        failed write restores the previous group: ``stored_before`` in
+        incremental mode. In force mode, or when the incremental scan failed, it
+        is None and the points are read back. A fact that kept its point swaps
+        back to the tokens that point holds. A failed read or vocabulary write
+        is logged, not raised.
         """
         if not unwritten:
             return
@@ -568,7 +608,7 @@ class FactIndexer:
             return False
         return True
 
-    async def index_fact(self, fact: Fact) -> None:
+    async def index_fact(self, fact: Fact, *, retry_timeout: float | None = None) -> None:
         """
         Index a single fact.
 
@@ -581,11 +621,16 @@ class FactIndexer:
 
         Args:
             fact: Fact to index
+            retry_timeout: Seconds to keep retrying while the embedding service is
+                unavailable, which holds the collection lock. Default from the
+                embedder, whose budget is meant for bulk indexing.
         """
         async with self._mutation_target() as collection:
-            await self._index_single_fact(fact, collection)
+            await self._index_single_fact(fact, collection, retry_timeout=retry_timeout)
 
-    async def _index_single_fact(self, fact: Fact, collection: str) -> None:
+    async def _index_single_fact(
+        self, fact: Fact, collection: str, *, retry_timeout: float | None = None
+    ) -> None:
         await self._ensure_global_vocab()
 
         if self.global_vocab.get_codebase_doc_count(FACTS_CODEBASE_ID) == 0:
@@ -610,7 +655,9 @@ class FactIndexer:
             stored = True
 
         try:
-            await self._index_fact(fact, collection, on_commit=mark_stored)
+            await self._index_fact(
+                fact, collection, on_commit=mark_stored, retry_timeout=retry_timeout
+            )
         except BaseException:
             # Until the new group is stored the fact is unchanged: a failed
             # embed writes nothing, and a failed upsert restores (or journals
@@ -656,25 +703,24 @@ class FactIndexer:
         fact: Fact,
         collection: str,
         *,
+        replace: Collection[Any] = (),
         on_commit: Callable[[], object] | None = None,
-        replace_malformed: bool = False,
-    ) -> None:
-        """Index a single fact; ``on_commit`` runs once its group is stored.
+        retry_timeout: float | None = None,
+    ) -> set[Any]:
+        """Index a single fact and return the IDs of its points.
+
+        ``on_commit`` runs once they are stored. They replace the previous ones,
+        including those that ``replace`` names, which may be too damaged to tell.
 
         Callers register the fact's terms first. A contribution that is still
         empty here means that registration failed, which is logged and does
         not stop the write; the sparse vector then lacks unregistered terms.
-        ``replace_malformed`` deletes stored points whose fragment markers are
-        too damaged for the new group to replace them.
         """
         # Generate searchable text
         text = generate_fact_text(fact)
 
         # Generate sparse vector
         sparse = self.global_vocab.vectorize_document(text)
-
-        # Generate point ID
-        point_id = generate_point_id(f"fact:{fact.id}")
 
         # Build rich payload for "enhanced hybrid" strategy
         # Includes normalized fields for filtering and integrity flags
@@ -716,51 +762,18 @@ class FactIndexer:
 
         points = await fragment_point(
             self.embedder,
-            point_id=point_id,
+            point_id=_point_id(fact.id),
             payload=payload,
             sparse=sparse,
             text=text,
             vectorize=self.global_vocab.vectorize_document,
+            retry_timeout=retry_timeout,
         )
-        try:
-            await upsert_fragment_group(self.storage, collection, points, on_commit=on_commit)
-        except ValueError:
-            # Only damaged points are worth deleting; other errors would recur.
-            if not replace_malformed or not await self._delete_malformed(
-                fact.id, collection, points
-            ):
-                raise
-            await upsert_fragment_group(self.storage, collection, points, on_commit=on_commit)
+        await upsert_fragment_group(
+            self.storage, collection, points, replace=replace, on_commit=on_commit
+        )
         logger.debug(f"Indexed fact {fact.id}")
-
-    async def _delete_malformed(
-        self, fact_id: UUID, collection: str, points: list[PointStruct]
-    ) -> bool:
-        """Delete a fact's points if those ``points`` would replace have broken markers."""
-        client = await self.storage.get_client()
-        canonical_id = points[0].id
-        broken: list[Any] = []
-        for start in range(0, len(points), 128):
-            for record in await client.retrieve(
-                collection,
-                ids=[point.id for point in points[start : start + 128]],
-                with_payload=True,
-            ):
-                try:
-                    marker = fragment_marker(record.payload or {})
-                except ValueError:
-                    broken.append(record.id)
-                    continue
-                if record.id == canonical_id and marker is not None:
-                    if marker["index"] != 0 or marker["parent_id"] != canonical_id:
-                        broken.append(record.id)
-        if not broken:
-            return False
-        logger.warning(f"Replacing malformed points of fact {fact_id}")
-        await self._delete_fact_point(fact_id, collection)
-        # A damaged payload may not name its fact.
-        await self.storage.delete_points(collection, broken)
-        return True
+        return {point.id for point in points}
 
     async def _delete_fact_point(self, fact_id: UUID, collection: str) -> None:
         """Delete point for a fact."""
@@ -768,6 +781,7 @@ class FactIndexer:
             collection,
             field="fact_id",
             value=str(fact_id),
+            conditions=[_FACT_POINTS],
         )
 
     async def _delete_all_fact_points(self, collection: str) -> None:
@@ -778,37 +792,32 @@ class FactIndexer:
             value="fact",
         )
 
-    async def _delete_stale_facts(self, collection: str, fact_ids: set[str]) -> None:
-        """Delete the points of every fact that is no longer in the store.
+    async def _delete_stale_facts(
+        self, collection: str, fact_ids: set[str]
+    ) -> dict[str, list[Any]]:
+        """Delete the points of every fact that is not in the store; those that name none too.
 
-        Points that do not name a fact are deleted too.
+        Returns the IDs of the remaining points by fact. A damaged payload can name
+        no fact or another one, so the ID and lineage of a point count first.
         """
-        client = await self.storage.get_client()
-        stale: set[str] = set()
-        unowned: list[Any] = []
-        offset = None
-        while True:
-            records, offset = await client.scroll(
-                collection,
-                scroll_filter=Filter(
-                    must=[FieldCondition(key="type", match=MatchValue(value="fact"))]
-                ),
-                limit=1000,
-                offset=offset,
-                with_payload=["fact_id"],
-                with_vectors=False,
-            )
-            for record in records:
-                fact_id = (record.payload or {}).get("fact_id")
-                if not isinstance(fact_id, str):
-                    unowned.append(record.id)
-                elif fact_id not in fact_ids:
-                    stale.add(fact_id)
-            if offset is None:
-                break
-        for fact_id in stale:
-            await self.storage.delete_by_filter(collection, field="fact_id", value=fact_id)
-        await self.storage.delete_points(collection, unowned)
+        owners: dict[Any, str] = {_point_id(fact_id): fact_id for fact_id in fact_ids}
+        owned: dict[str, list[Any]] = defaultdict(list)
+        stale: list[Any] = []
+        async for record in self.storage.scroll_records(
+            collection, [_FACT_POINTS], payload_fields=["fact_id", FRAGMENT_KEY]
+        ):
+            payload = record.payload or {}
+            try:
+                parent = (fragment_marker(payload) or {}).get("parent_id")
+            except ValueError:
+                parent = None
+            fact_id = owners.get(record.id) or owners.get(parent) or str(payload.get("fact_id"))
+            if fact_id in fact_ids:
+                owned[fact_id].append(record.id)
+            else:
+                stale.append(record.id)
+        await self.storage.delete_points(collection, stale)
+        return owned
 
     async def close(self) -> None:
         """Close connections safely."""

@@ -62,6 +62,8 @@ if is_error_response(result):
 - `ErrorCode.TIMEOUT` - Operation timed out
 - `ErrorCode.INTERNAL_ERROR` - Unexpected error
 
+An error dict returned by an MCP tool is an ordinary, successful result to the protocol. Decorate tools with `wrap_mcp_error_envelope` (`vector_core.mcp`), or return `mcp_error_result(...)`, so that clients see a failure. Command line tools report errors with `emit_error` (`vector_core.cli_utils`).
+
 ### ErrorCollector (errors.py)
 
 For batch operations that may partially fail:
@@ -112,11 +114,11 @@ All resources support context managers:
 
 ```python
 with GlossaryStore(db_path) as store:
-    store.add_entry(...)
+    store.create(...)
 # Automatically closed
 
 async with QdrantStorage(...) as storage:
-    await storage.upsert(...)
+    await storage.upsert_batch(...)
 # Automatically closed
 ```
 
@@ -136,8 +138,8 @@ class EmbeddingClient:
 
 **States:**
 - **Closed**: Normal operation
-- **Open**: All requests fail fast for `_circuit_reset_time` seconds
-- **Half-Open**: After reset time, allow one request to test recovery
+- **Open**: For `_circuit_reset_time` seconds, queries fail fast and document requests wait within their retry budget. A failure that opens the circuit raises `EmbeddingUnavailableError`, which ends bulk indexing
+- **Half-Open**: After the reset time, requests are let through again. The first success closes the circuit, a failure opens it again
 
 ### Health Checks
 
@@ -192,12 +194,12 @@ cache.invalidate_prefix(f"{codebase_id}|")
 
 ### GlobalVocabulary Cache (embeddings/global_vocab.py)
 
-Multi-server safe caching with configurable TTL (default 5s):
+Vectorizing a query or document looks up its own words by primary key. Only fuzzy matching of misspelled words loads the whole vocabulary, which is then kept for a configurable TTL (default 5s), so that every server soon sees what another one registered:
 
 ```python
-# In-memory cache refreshes every 5s for multi-server consistency
 vocab = GlobalVocabulary.get_instance()
-# Automatically refreshes stale cache from SQLite
+vocab.vectorize_query("max retries")  # Two primary-key lookups
+vocab.vectorize_query("max retreis")  # Loads the vocabulary, or uses the copy in memory
 ```
 
 ## SQLite Patterns
@@ -219,6 +221,13 @@ class MyStore(ThreadSafeSQLiteStore):
         conn = self._get_conn()
         conn.execute("CREATE TABLE IF NOT EXISTS ...")
         conn.commit()
+```
+
+Connections live as long as their thread, so run every write in `with conn:`. A failed write, such as one that timed out waiting for a lock, would otherwise leave the connection inside its transaction:
+
+```python
+with conn:  # Commits, or rolls back on any exception
+    conn.execute("INSERT INTO ...")
 ```
 
 **Features:**
@@ -252,6 +261,15 @@ result.model_dump(mode="json")
 
 ## Retry Patterns
 
+### Retry Budgets (embeddings/client.py)
+
+How long to retry depends on who is waiting. `EmbeddingClient` retries document requests for ten minutes, so that indexing and migrations outlast a restart of the backend, and queries for five seconds, after which `EmbeddingUnavailableError` lets a search fall back to keywords. No further attempt starts once attempts and waits have used up the budget. A single call can have its own, such as a write that holds a lock:
+
+```python
+client = EmbeddingClient(document_retry_timeout=30, query_retry_timeout=2)
+vector = await client.embed_single(text, retry_timeout=10)
+```
+
 ### async_retry (utils/retry.py)
 
 Exponential backoff with configurable retries:
@@ -259,16 +277,16 @@ Exponential backoff with configurable retries:
 ```python
 from vector_core.utils.retry import async_retry
 
-@async_retry(max_attempts=3, base_delay=1.0, max_delay=30.0)
+@async_retry(max_retries=3, initial_delay=1.0, max_delay=30.0)
 async def embed_text(text: str) -> list[float]:
-    return await client.embed(text)
+    return await client.embed_single(text)
 ```
 
 ## Cross-Process Locking Strategy
 
 Different MCP servers use different locking strategies based on their needs:
 
-### SQLite WAL Mode (mcp-notes, mcp-docs)
+### SQLite WAL Mode (notes, documents)
 
 For notes and documents, SQLite WAL mode provides sufficient cross-process safety:
 
@@ -287,7 +305,7 @@ config = SQLiteConfig(
 - SQLite handles race conditions automatically
 - No need for explicit file locks
 
-### fcntl File Locks (mcp-codesearch)
+### fcntl File Locks (code search)
 
 Code search uses explicit POSIX file locks for expensive operations:
 
@@ -321,11 +339,11 @@ with file_lock(index_lock_path, timeout=0):  # Non-blocking
 
 Query preprocessing is intentionally NOT consolidated because each domain has unique needs:
 
-| Server | Parser | Key Features |
+| Domain | Parser | Key Features |
 |--------|--------|--------------|
-| mcp-codesearch | `search/preprocess.py` | function:, class:, scope:, language inference |
-| mcp-notes | `search/filters.py` | tag:, category:, after:, before:, links_to: |
-| vector-core | `search/preprocess.py` | Generic QueryPreprocessor base class |
+| Code search | Its own | function:, class:, scope:, language inference |
+| Notes | Its own | tag:, category:, after:, before:, links_to: |
+| Any | `vector_core/search/preprocess.py` | Generic QueryPreprocessor base class |
 
 ### Shared Synonyms (vector-core)
 

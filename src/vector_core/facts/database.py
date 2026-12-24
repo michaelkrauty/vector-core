@@ -2,16 +2,14 @@
 
 import logging
 import sqlite3
+from collections import deque
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from vector_core.settings import settings
-from vector_core.utils.sentinel import UNSET, UnsetType, is_set
-from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore
-
+from vector_core.errors import DatabaseError, DatabaseIntegrityError, DatabaseLockError
 from vector_core.facts.models import (
     DuplicateFactError,
     Fact,
@@ -22,6 +20,9 @@ from vector_core.facts.models import (
     SourceType,
     compute_spo_hash,
 )
+from vector_core.settings import settings
+from vector_core.utils.sentinel import UNSET, UnsetType, is_set
+from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore
 
 logger = logging.getLogger(__name__)
 
@@ -206,10 +207,24 @@ class FactStore(ThreadSafeSQLiteStore):
             "CREATE INDEX IF NOT EXISTS idx_adjacency_entity "
             "ON entity_adjacency(entity_name, entity_type)"
         )
+        # Graph traversal, neighbor lookups and deletes find rows by fact
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_adjacency_fact ON entity_adjacency(fact_id)")
 
         conn.commit()
 
-    def create(
+    def _write_error(self, error: sqlite3.Error, action: str) -> DatabaseError:
+        """Translate a failed write, which its transaction has already rolled back."""
+        message = str(error).lower()
+        if not isinstance(error, sqlite3.OperationalError):
+            logger.error(f"SQLite error: failed to {action}: {error}")
+            return DatabaseError(f"Database error: {error}")
+        if "locked" in message or "busy" in message:
+            logger.warning(f"Database locked: failed to {action}: {error}")
+            return DatabaseLockError(str(self.db_path), 5.0)
+        logger.error(f"Operational error: failed to {action}: {error}")
+        return DatabaseError(f"Failed to {action}: {error}")
+
+    def create(  # noqa: PLR0917
         self,
         subject: str,
         predicate: str,
@@ -294,60 +309,46 @@ class FactStore(ThreadSafeSQLiteStore):
             modified=now,
         )
 
-        # Insert fact with transaction safety
+        # Rolls back on any failure, so a lock timeout cannot leave the
+        # long-lived connection inside a transaction
         try:
-            conn.execute(
-                """
-                INSERT INTO facts
-                (id, subject, subject_type, predicate, object, object_type,
-                 context, confidence, valid_from, valid_to, spo_hash, created, modified)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    str(fact_id),
-                    subject,
-                    subject_type,
-                    predicate,
-                    object_value,
-                    object_type,
-                    context,
-                    confidence,
-                    valid_from.isoformat() if valid_from else None,
-                    valid_to.isoformat() if valid_to else None,
-                    spo_hash,
-                    now.isoformat(),
-                    now.isoformat(),
-                ),
-            )
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO facts
+                    (id, subject, subject_type, predicate, object, object_type,
+                     context, confidence, valid_from, valid_to, spo_hash, created, modified)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(fact_id),
+                        subject,
+                        subject_type,
+                        predicate,
+                        object_value,
+                        object_type,
+                        context,
+                        confidence,
+                        valid_from.isoformat() if valid_from else None,
+                        valid_to.isoformat() if valid_to else None,
+                        spo_hash,
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
 
-            # Insert source if provided
-            if source:
-                self._insert_source(conn, fact_id, source)
+                # Insert source if provided
+                if source:
+                    self._insert_source(conn, fact_id, source)
 
-            # Update entity adjacency
-            self._update_adjacency(conn, fact_id, subject, subject_type, "subject")
-            self._update_adjacency(conn, fact_id, object_value, object_type, "object")
-
-            conn.commit()
+                # Update entity adjacency
+                self._update_adjacency(conn, fact_id, subject, subject_type, "subject")
+                self._update_adjacency(conn, fact_id, object_value, object_type, "object")
         except sqlite3.IntegrityError as e:
-            conn.rollback()
             logger.error(f"Integrity error creating fact: {e}")
             raise DuplicateFactError(spo_hash, "unknown") from e
-        except sqlite3.OperationalError as e:
-            conn.rollback()
-            error_msg = str(e).lower()
-            if "locked" in error_msg or "busy" in error_msg:
-                logger.warning(f"Database locked during fact creation: {e}")
-                from vector_core.errors import DatabaseLockError
-                raise DatabaseLockError(str(self.db_path), 5.0) from e
-            logger.error(f"Operational error creating fact: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Failed to create fact: {e}") from e
         except sqlite3.Error as e:
-            conn.rollback()
-            logger.error(f"SQLite error creating fact: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Database error: {e}") from e
+            raise self._write_error(e, "create fact") from e
         return fact
 
     def _insert_source(
@@ -585,54 +586,48 @@ class FactStore(ThreadSafeSQLiteStore):
 
         conn = self._get_conn()
 
-        # Load fact for update (raises FactNotFoundError if not found)
-        fact = self.read(fact_id)
+        with conn:
+            # Lock out other writers, so that what is read here still holds when it is written.
+            conn.execute("BEGIN IMMEDIATE")
+            fact = self.read(fact_id)  # Raises FactNotFoundError if not found
 
-        # Validate the effective validity range (new value where provided,
-        # otherwise the fact's existing value) before writing anything.
-        effective_from = valid_from if is_set(valid_from) else fact.valid_from
-        effective_to = valid_to if is_set(valid_to) else fact.valid_to
-        _require_valid_date_range(effective_from, effective_to)
+            # Validate the effective validity range (new value where provided,
+            # otherwise the fact's existing value) before writing anything.
+            effective_from = valid_from if is_set(valid_from) else fact.valid_from
+            effective_to = valid_to if is_set(valid_to) else fact.valid_to
+            _require_valid_date_range(effective_from, effective_to)
 
-        now = datetime.now(UTC)
+            # Build updates
+            updates = []
+            params: list[Any] = []
 
-        # Build updates
-        updates = []
-        params: list[Any] = []
+            if is_set(context):
+                updates.append("context = ?")
+                params.append(context)
+                fact.context = context
 
-        if is_set(context):
-            updates.append("context = ?")
-            params.append(context)
-            fact.context = context
+            if confidence is not None:
+                updates.append("confidence = ?")
+                params.append(confidence)
+                fact.confidence = confidence
 
-        if confidence is not None:
-            updates.append("confidence = ?")
-            params.append(confidence)
-            fact.confidence = confidence
+            if is_set(valid_from):
+                updates.append("valid_from = ?")
+                params.append(valid_from.isoformat() if valid_from else None)
+                fact.valid_from = valid_from
 
-        if is_set(valid_from):
-            updates.append("valid_from = ?")
-            params.append(valid_from.isoformat() if valid_from else None)
-            fact.valid_from = valid_from
+            if is_set(valid_to):
+                updates.append("valid_to = ?")
+                params.append(valid_to.isoformat() if valid_to else None)
+                fact.valid_to = valid_to
 
-        if is_set(valid_to):
-            updates.append("valid_to = ?")
-            params.append(valid_to.isoformat() if valid_to else None)
-            fact.valid_to = valid_to
+            # Always update modified timestamp
+            fact.modified = datetime.now(UTC)
+            updates.append("modified = ?")
+            params.append(fact.modified.isoformat())
 
-        # Always update modified timestamp
-        updates.append("modified = ?")
-        params.append(now.isoformat())
-        fact.modified = now
-
-        params.append(str(fact_id))
-
-        if updates:
-            conn.execute(
-                f"UPDATE facts SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            conn.commit()
+            params.append(str(fact_id))
+            conn.execute(f"UPDATE facts SET {', '.join(updates)} WHERE id = ?", params)
 
         return fact
 
@@ -649,32 +644,18 @@ class FactStore(ThreadSafeSQLiteStore):
         conn = self._get_conn()
 
         try:
-            # Delete from adjacency first (CASCADE handles sources)
-            conn.execute(
-                "DELETE FROM entity_adjacency WHERE fact_id = ?",
-                (str(fact_id),),
-            )
-
-            cursor = conn.execute(
-                "DELETE FROM facts WHERE id = ?",
-                (str(fact_id),),
-            )
-            conn.commit()
-        except sqlite3.OperationalError as e:
-            conn.rollback()
-            error_msg = str(e).lower()
-            if "locked" in error_msg or "busy" in error_msg:
-                logger.warning(f"Database locked during fact deletion: {e}")
-                from vector_core.errors import DatabaseLockError
-                raise DatabaseLockError(str(self.db_path), 5.0) from e
-            logger.error(f"Operational error deleting fact: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Failed to delete fact: {e}") from e
+            with conn:
+                # Delete from adjacency first (CASCADE handles sources)
+                conn.execute(
+                    "DELETE FROM entity_adjacency WHERE fact_id = ?",
+                    (str(fact_id),),
+                )
+                cursor = conn.execute(
+                    "DELETE FROM facts WHERE id = ?",
+                    (str(fact_id),),
+                )
         except sqlite3.Error as e:
-            conn.rollback()
-            logger.error(f"SQLite error deleting fact: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Database error: {e}") from e
+            raise self._write_error(e, "delete fact") from e
         return cursor.rowcount > 0
 
     def add_source(self, fact_id: UUID, source: FactSource) -> Fact:
@@ -697,41 +678,58 @@ class FactStore(ThreadSafeSQLiteStore):
         _ = self.read(fact_id)
 
         try:
-            # Insert source
-            self._insert_source(conn, fact_id, source)
-
-            # Update modified timestamp
-            now = datetime.now(UTC)
-            conn.execute(
-                "UPDATE facts SET modified = ? WHERE id = ?",
-                (now.isoformat(), str(fact_id)),
-            )
-            conn.commit()
+            with conn:
+                self._insert_source(conn, fact_id, source)
+                conn.execute(
+                    "UPDATE facts SET modified = ? WHERE id = ?",
+                    (datetime.now(UTC).isoformat(), str(fact_id)),
+                )
         except sqlite3.IntegrityError as e:
-            conn.rollback()
             logger.error(f"Integrity error adding source to fact: {e}")
-            from vector_core.errors import DatabaseIntegrityError
             raise DatabaseIntegrityError(f"Failed to add source: {e}") from e
-        except sqlite3.OperationalError as e:
-            conn.rollback()
-            error_msg = str(e).lower()
-            if "locked" in error_msg or "busy" in error_msg:
-                logger.warning(f"Database locked during add_source: {e}")
-                from vector_core.errors import DatabaseLockError
-                raise DatabaseLockError(str(self.db_path), 5.0) from e
-            logger.error(f"Operational error adding source: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Failed to add source: {e}") from e
         except sqlite3.Error as e:
-            conn.rollback()
-            logger.error(f"SQLite error adding source: {e}")
-            from vector_core.errors import DatabaseError
-            raise DatabaseError(f"Database error: {e}") from e
+            raise self._write_error(e, "add source") from e
 
         # Refresh and return
         return self.read(fact_id)
 
-    def query(
+    @staticmethod
+    def _entity_filter(
+        id_column: str, role: str, name: str | None, entity_type: str | None
+    ) -> tuple[str, list[Any]]:
+        """Condition selecting facts by the name or type of the entity in one role.
+
+        Adjacency rows hold both as lowercased by Python. SQLite's own LOWER()
+        folds ASCII letters only, and cannot use an index.
+        """
+        if not name and not entity_type:
+            return "", []
+        condition = f" AND {id_column} IN (SELECT fact_id FROM entity_adjacency WHERE role = ?"
+        params: list[Any] = [role]
+        if name:
+            condition += " AND entity_name = ?"
+            params.append(name.lower())
+        if entity_type:
+            condition += " AND entity_type = ?"
+            params.append(entity_type.lower())
+        return condition + ")", params
+
+    @staticmethod
+    def _predicate_filter(
+        conn: sqlite3.Connection, column: str, predicate: str | None
+    ) -> tuple[str, list[Any]]:
+        """Condition selecting facts by predicate, ignoring case as Python defines it."""
+        if not predicate:
+            return "", []
+        wanted = predicate.lower()
+        spellings = [
+            row[0]
+            for row in conn.execute("SELECT DISTINCT predicate FROM facts")
+            if row[0].lower() == wanted
+        ]
+        return f" AND {column} IN ({','.join('?' * len(spellings))})", spellings
+
+    def query(  # noqa: PLR0917
         self,
         subject: str | None = None,
         predicate: str | None = None,
@@ -765,25 +763,13 @@ class FactStore(ThreadSafeSQLiteStore):
         """
         params: list[Any] = []
 
-        if subject:
-            query += " AND LOWER(subject) = LOWER(?)"
-            params.append(subject)
-
-        if predicate:
-            query += " AND LOWER(predicate) = LOWER(?)"
-            params.append(predicate)
-
-        if object_value:
-            query += " AND LOWER(object) = LOWER(?)"
-            params.append(object_value)
-
-        if subject_type:
-            query += " AND LOWER(subject_type) = LOWER(?)"
-            params.append(subject_type)
-
-        if object_type:
-            query += " AND LOWER(object_type) = LOWER(?)"
-            params.append(object_type)
+        for condition, values in (
+            self._entity_filter("id", "subject", subject, subject_type),
+            self._entity_filter("id", "object", object_value, object_type),
+            self._predicate_filter(conn, "predicate", predicate),
+        ):
+            query += condition
+            params += values
 
         if min_confidence is not None:
             query += " AND confidence >= ?"
@@ -872,17 +858,13 @@ class FactStore(ThreadSafeSQLiteStore):
         """
         params: list[Any] = []
 
-        if subject_type:
-            query += " AND LOWER(f.subject_type) = LOWER(?)"
-            params.append(subject_type)
-
-        if object_type:
-            query += " AND LOWER(f.object_type) = LOWER(?)"
-            params.append(object_type)
-
-        if predicate:
-            query += " AND LOWER(f.predicate) = LOWER(?)"
-            params.append(predicate)
+        for condition, values in (
+            self._entity_filter("f.id", "subject", None, subject_type),
+            self._entity_filter("f.id", "object", None, object_type),
+            self._predicate_filter(conn, "f.predicate", predicate),
+        ):
+            query += condition
+            params += values
 
         query += " ORDER BY f.modified DESC LIMIT ?"
         params.append(limit)
@@ -976,6 +958,7 @@ class FactStore(ThreadSafeSQLiteStore):
         Update status of sources matching criteria.
 
         Used for integrity tracking when source documents are modified/deleted.
+        A fact whose source changes its status counts as modified.
 
         Args:
             source_type: Source type to match (None = all types)
@@ -993,30 +976,34 @@ class FactStore(ThreadSafeSQLiteStore):
             return 0
 
         conn = self._get_conn()
-        now = datetime.now(UTC)
-
-        query = "UPDATE fact_sources SET status = ?, verified_at = ?"
-        params: list[Any] = [new_status.value, now.isoformat()]
+        now = datetime.now(UTC).isoformat()
 
         conditions: list[str] = []
+        params: list[Any] = []
         if source_type is not None:
             conditions.append("source_type = ?")
             params.append(source_type.value)
 
-        if source_id:
+        if source_id is not None:
             conditions.append("source_id = ?")
             params.append(str(source_id))
 
-        if content_hash:
+        if content_hash is not None:
             conditions.append("content_hash = ?")
             params.append(content_hash)
 
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-
-        cursor = conn.execute(query, params)
-        conn.commit()
-        return cursor.rowcount
+        selected = " AND ".join(conditions)
+        with conn:
+            # The indexed fact shows the status of its sources, so it has changed too.
+            conn.execute(
+                "UPDATE facts SET modified = ? WHERE id IN "
+                f"(SELECT fact_id FROM fact_sources WHERE {selected} AND status != ?)",
+                [now, *params, new_status.value],
+            )
+            return conn.execute(
+                f"UPDATE fact_sources SET status = ?, verified_at = ? WHERE {selected}",
+                [new_status.value, now, *params],
+            ).rowcount
 
     def count(self) -> int:
         """Get total fact count."""
@@ -1025,7 +1012,7 @@ class FactStore(ThreadSafeSQLiteStore):
         result = cursor.fetchone()
         return int(result[0]) if result else 0
 
-    def find_connections(
+    def find_connections(  # noqa: PLR0912, PLR0915, PLR0917
         self,
         source_entity: str,
         target_entity: str | None = None,
@@ -1052,8 +1039,6 @@ class FactStore(ThreadSafeSQLiteStore):
             List of paths, where each path is a list of Facts connecting entities.
             For target_entity=None, returns single-fact paths to all reachable entities.
         """
-        from collections import deque
-
         max_depth = min(max(1, max_depth), 10)
         conn = self._get_conn()
 
@@ -1082,7 +1067,7 @@ class FactStore(ThreadSafeSQLiteStore):
         start_query = """
             SELECT DISTINCT entity_name, entity_type, fact_id
             FROM entity_adjacency
-            WHERE LOWER(entity_name) = ?
+            WHERE entity_name = ?
         """
         start_params: list[Any] = [source_entity]
 
@@ -1124,7 +1109,7 @@ class FactStore(ThreadSafeSQLiteStore):
             adj_query = """
                 SELECT fact_id, MIN(role)
                 FROM entity_adjacency
-                WHERE LOWER(entity_name) = ?
+                WHERE entity_name = ?
             """
             adj_params: list[Any] = [current_entity]
 
@@ -1147,7 +1132,7 @@ class FactStore(ThreadSafeSQLiteStore):
                 other_query = """
                     SELECT entity_name, entity_type, role
                     FROM entity_adjacency
-                    WHERE fact_id = ? AND NOT (LOWER(entity_name) = ? AND role = ?)
+                    WHERE fact_id = ? AND NOT (entity_name = ? AND role = ?)
                 """
                 other_cursor = conn.execute(
                     other_query,
@@ -1264,8 +1249,8 @@ class FactStore(ThreadSafeSQLiteStore):
         Iterate over all facts.
 
         The id list is snapshotted up front and each fact is read lazily. A
-        single fact that cannot be loaded — deleted by another writer between
-        the snapshot and its read, or a malformed stored row — is skipped
+        single fact that cannot be loaded (deleted by another writer between
+        the snapshot and its read, or a malformed stored row) is skipped
         rather than aborting iteration over the rest of the corpus. A failure
         of the initial id query itself is *not* swallowed: it propagates, so a
         systemic read failure stays loud.
@@ -1289,7 +1274,7 @@ class FactStore(ThreadSafeSQLiteStore):
                 # Fail loud.
                 raise
             except (ValueError, KeyError, TypeError):
-                # Malformed stored row (bad date/enum/uuid) — skip just this
+                # Malformed stored row (bad date/enum/uuid): skip just this
                 # fact rather than aborting iteration over the rest.
                 logger.warning(
                     "Skipping unreadable fact %s during iter_all", row[0], exc_info=True

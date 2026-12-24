@@ -11,13 +11,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from vector_core.embeddings import global_vocab as global_vocab_module
-from vector_core.embeddings.global_vocab import GlobalVocabulary
+from vector_core.embeddings.global_vocab import SCHEMA_VERSION, GlobalVocabulary
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.embeddings.tokenization import (
     FuzzyCandidateIndex,
     levenshtein_distance,
     levenshtein_similarity,
 )
+from vector_core.settings import settings
 
 
 class TestGlobalVocabularyInit:
@@ -156,6 +157,33 @@ class TestCodebaseRegistration:
         assert vocab.get_tokens_by_indices(requested) == {
             index: token for token, index in reversed(token_to_index.items())
         }
+        vocab.close()
+
+    def test_registered_tokens_come_from_the_sparse_vector_if_it_is_usable(self, tmp_path):
+        """A document of an earlier release may have been split differently."""
+        vocab = GlobalVocabulary(db_path=tmp_path / "test.db")
+        text = "getUser RTX3090"
+        old, new = {"get", "user", "rt"}, set(vocab.tokenize(text))
+        assert old != new
+        vocab.register_codebase("test", [old, {"unrelated"}])
+        indices = [vocab._get_vocab()[token] for token in old]
+
+        assert vocab.registered_tokens(text, indices) == old
+        assert vocab.registered_tokens(text, []) == set()
+        assert vocab.registered_tokens(text, None) == new
+        assert vocab.registered_tokens(text, [*indices, 99]) == new
+        vocab.close()
+
+    @pytest.mark.parametrize("token", ["unrelated", "ser", "use", "tx", "x3090"])
+    def test_vector_of_another_vocabulary_is_told_by_its_words(self, tmp_path, token):
+        """None of these was ever a token of the text, although most are within it."""
+        vocab = GlobalVocabulary(db_path=tmp_path / "test.db")
+        text = "getUser RTX3090"
+        vocab.register_codebase("test", [{"get", "user", token}])
+        indices = list(vocab._get_vocab().values())
+        assert vocab.vector_tokens(text, indices) is None
+        assert vocab.registered_tokens(text, indices) == set(vocab.tokenize(text))
+        assert vocab.vector_tokens("", indices) == {"get", "user", token}  # The text is not known.
         vocab.close()
 
     def test_codebase_ids_include_contribution_without_count(self, tmp_path):
@@ -520,7 +548,7 @@ class TestQueryVectorization:
 
         common_weight = None
         rare_weight = None
-        for idx, val in zip(vec.indices, vec.values):
+        for idx, val in zip(vec.indices, vec.values, strict=True):
             if idx == common_idx:
                 common_weight = val
             elif idx == rare_idx:
@@ -1025,9 +1053,6 @@ class TestThreadSafety:
 
         Tests that the lock-first singleton pattern prevents race conditions.
         """
-        import threading
-
-        from vector_core.settings import settings
 
         # Reset singleton state first
         GlobalVocabulary.reset_instance()
@@ -1190,9 +1215,6 @@ class TestEdgeCases:
 
     def test_schema_version_set_on_new_db(self, tmp_path):
         """Schema version is set when creating new database."""
-        import sqlite3
-
-        from vector_core.embeddings.global_vocab import SCHEMA_VERSION
 
         db_path = tmp_path / "test.db"
         vocab = GlobalVocabulary(db_path=db_path)
@@ -1209,9 +1231,6 @@ class TestEdgeCases:
 
     def test_schema_version_future_version_raises(self, tmp_path):
         """Opening database with newer schema version raises error."""
-        import sqlite3
-
-        from vector_core.embeddings.global_vocab import SCHEMA_VERSION
 
         db_path = tmp_path / "test.db"
 
@@ -1374,7 +1393,6 @@ class TestExceptionRollback:
 
         # First register
         vocab.register_codebase("test", [{"token1"}])
-        initial_size = vocab.vocab_size
 
         # Incremental update
         new_tokens = vocab.update_codebase_incremental(
@@ -1431,10 +1449,10 @@ class TestFuzzyMatching:
 
         vocab_dict = vocab._get_vocab()
         match, score = vocab._find_fuzzy_match(
-            "helo", vocab_dict, vocab._get_doc_freq(), threshold=0.6
+            "hxllo", vocab_dict, vocab._get_doc_freq(), threshold=0.6
         )
 
-        # "helo" is close to both "hello" and "hallo"
+        # "hxllo" is close to both "hello" and "hallo"
         assert match in ["hello", "hallo"]
         assert score >= 0.6
         vocab.close()
@@ -1517,8 +1535,8 @@ class TestFuzzyMatchCandidateOrdering:
 
 
 # Reference implementation of fuzzy matching: a plain dynamic-programming edit
-# distance and the scan over every vocabulary token that GlobalVocabulary used
-# before candidates were indexed, restricted to tokens with doc_freq > 0.
+# distance, the rules for which words may match, and a scan over every vocabulary
+# token with doc_freq > 0.
 
 
 def _reference_levenshtein(s1: str, s2: str) -> int:
@@ -1544,6 +1562,32 @@ def _reference_similarity(s1: str, s2: str) -> float:
     return 1.0 - (_reference_levenshtein(s1, s2) / max(len(s1), len(s2)))
 
 
+def _reference_osa(s1: str, s2: str) -> int:
+    """Edit distance in which swapping two adjacent characters is one edit."""
+    rows = [[max(i, j) if not i * j else 0 for j in range(len(s2) + 1)] for i in range(len(s1) + 1)]
+    for i in range(1, len(s1) + 1):
+        for j in range(1, len(s2) + 1):
+            rows[i][j] = min(
+                rows[i - 1][j] + 1,
+                rows[i][j - 1] + 1,
+                rows[i - 1][j - 1] + (s1[i - 1] != s2[j - 1]),
+            )
+            if i > 1 and j > 1 and s1[i - 1] == s2[j - 2] and s1[i - 2] == s2[j - 1]:
+                rows[i][j] = min(rows[i][j], rows[i - 2][j - 2] + 1)
+    return rows[-1][-1]
+
+
+def _reference_score(token: str, candidate: str) -> float:
+    """Similarity if the pair may match at all, else 0.0."""
+    shorter = min(len(token), len(candidate))
+    if shorter < 5 or not token.isalpha() or not candidate.isalpha():
+        return 0.0
+    distance = _reference_osa(token, candidate)
+    if distance > (1 if shorter < 9 else 2):
+        return 0.0
+    return 1.0 - distance / max(len(token), len(candidate))
+
+
 def _reference_fuzzy_match(
     token: str, vocab: dict[str, int], doc_freq: dict[str, int], threshold: float
 ) -> tuple[str | None, float]:
@@ -1554,29 +1598,32 @@ def _reference_fuzzy_match(
             continue
         if abs(len(candidate) - len(token)) > 2:
             continue
-        score = _reference_similarity(token, candidate)
+        score = _reference_score(token, candidate)
         if score > best_score and score >= threshold:
             best_score = score
             best_match = candidate
     return best_match, best_score
 
 
-# A small alphabet makes near-duplicates and equal scores common; the non-ASCII
+# A small alphabet makes near-duplicates and equal scores common; its non-ASCII
 # characters (two-byte, CJK, astral) check that matching works on code points.
-_FUZZ_ALPHABET = "abcdeé字🙂"
+_FUZZ_ALPHABET = "é字𝐚"
 
 
-def _random_word(rng: random.Random, min_len: int = 1, max_len: int = 10) -> str:
+def _random_word(rng: random.Random, min_len: int = 3, max_len: int = 12) -> str:
     return "".join(rng.choice(_FUZZ_ALPHABET) for _ in range(rng.randint(min_len, max_len)))
 
 
 def _mutate(rng: random.Random, word: str) -> str:
-    """Apply one to three random single-character edits."""
+    """Apply one to three random edits, including swaps of adjacent characters."""
     chars = list(word)
     for _ in range(rng.randint(1, 3)):
-        op = rng.choice(("insert", "delete", "substitute"))
+        op = rng.choice(("insert", "delete", "substitute", "swap"))
         if op == "insert" or not chars:
             chars.insert(rng.randint(0, len(chars)), rng.choice(_FUZZ_ALPHABET))
+        elif op == "swap":
+            i = rng.randrange(len(chars))
+            chars[i : i + 2] = reversed(chars[i : i + 2])
         elif op == "delete":
             del chars[rng.randrange(len(chars))]
         else:
@@ -1638,7 +1685,7 @@ class _CoverageCounts:
             for candidate in vocab
             if doc_freq.get(candidate, 0) > 0
             and abs(len(candidate) - len(token)) <= 2
-            and _reference_similarity(token, candidate) == score
+            and _reference_score(token, candidate) == score
         ]
         if len(tied) > 1:
             self.ties += 1
@@ -1647,7 +1694,7 @@ class _CoverageCounts:
         if any(
             doc_freq.get(candidate, 0) <= 0
             and abs(len(candidate) - len(token)) <= 2
-            and _reference_similarity(token, candidate) > score
+            and _reference_score(token, candidate) > score
             for candidate in vocab
         ):
             self.closer_zero_frequency += 1
@@ -1661,7 +1708,7 @@ class TestFuzzyMatchDifferential:
         vocab_obj = GlobalVocabulary(db_path=tmp_path / "diff.db")
         rng = random.Random(1101)
         counts = _CoverageCounts()
-        for _ in range(25):
+        for _ in range(40):
             vocab, doc_freq = _random_vocabulary(rng, rng.randint(20, 160))
             for _ in range(60):
                 token = _random_query_token(rng, vocab)
@@ -1709,26 +1756,26 @@ class TestFuzzyMatchSemantics:
     """Boundary, tie and length-window rules of _find_fuzzy_match."""
 
     def test_score_equal_to_threshold_matches(self, tmp_path):
-        """Distance 2 at length 8 scores exactly 0.75, which meets threshold 0.75."""
+        """Distance 2 at length 10 scores exactly 0.8, which meets threshold 0.8."""
         vocab_obj = GlobalVocabulary(db_path=tmp_path / "fz.db")
-        vocab = {"abcdefxy": 0}
-        doc_freq = {"abcdefxy": 1}
+        vocab = {"abcdefghxy": 0}
+        doc_freq = {"abcdefghxy": 1}
 
-        assert vocab_obj._find_fuzzy_match("abcdefgh", vocab, doc_freq, 0.75) == (
-            "abcdefxy",
-            0.75,
+        assert vocab_obj._find_fuzzy_match("abcdefghij", vocab, doc_freq, 0.8) == (
+            "abcdefghxy",
+            0.8,
         )
-        assert vocab_obj._find_fuzzy_match("abcdefgh", vocab, doc_freq, 0.7500001) == (None, 0.0)
+        assert vocab_obj._find_fuzzy_match("abcdefghij", vocab, doc_freq, 0.8000001) == (None, 0.0)
         vocab_obj.close()
 
     def test_tie_goes_to_first_token_in_iteration_order(self, tmp_path):
         vocab_obj = GlobalVocabulary(db_path=tmp_path / "fz.db")
-        forward = {"abcx": 0, "abcy": 1}
-        backward = {"abcy": 0, "abcx": 1}
-        doc_freq = {"abcx": 1, "abcy": 1}
+        forward = {"abcdx": 0, "abcdy": 1}
+        backward = {"abcdy": 0, "abcdx": 1}
+        doc_freq = {"abcdx": 1, "abcdy": 1}
 
-        assert vocab_obj._find_fuzzy_match("abcz", forward, doc_freq, 0.7) == ("abcx", 0.75)
-        assert vocab_obj._find_fuzzy_match("abcz", backward, doc_freq, 0.7) == ("abcy", 0.75)
+        assert vocab_obj._find_fuzzy_match("abcdz", forward, doc_freq, 0.7) == ("abcdx", 0.8)
+        assert vocab_obj._find_fuzzy_match("abcdz", backward, doc_freq, 0.7) == ("abcdy", 0.8)
         vocab_obj.close()
 
     def test_tie_between_lengths_goes_to_first_token_in_iteration_order(self, tmp_path):
@@ -1768,12 +1815,12 @@ class TestFuzzyMatchSemantics:
 
     def test_zero_frequency_and_missing_tokens_are_not_candidates(self, tmp_path):
         vocab_obj = GlobalVocabulary(db_path=tmp_path / "fz.db")
-        vocab = {"parser": 0, "parses": 1, "parsers": 2}
-        doc_freq = {"parser": 0, "parsers": 1}
+        vocab = {"parser": 0, "parses": 1, "parse": 2}
+        doc_freq = {"parser": 0, "parse": 1}
 
         assert vocab_obj._find_fuzzy_match("parsr", vocab, doc_freq, 0.7) == (
-            "parsers",
-            levenshtein_similarity("parsr", "parsers"),
+            "parse",
+            levenshtein_similarity("parsr", "parse"),
         )
         vocab_obj.close()
 
@@ -1781,13 +1828,13 @@ class TestFuzzyMatchSemantics:
 class TestFuzzyMatchSkipsRemovedTokens:
     """Tokens that no stored document contains are not fuzzy-match targets.
 
-    "parsr" is one edit from "parser" (similarity 5/6) and two from "parsers"
-    (similarity 5/7).
+    "parsr" is one edit from both "parser" (similarity 5/6) and "parse"
+    (similarity 4/5).
     """
 
     def test_zero_frequency_token_not_chosen_after_unregister(self, tmp_path):
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db")
-        vocab.register_codebase("live", [{"parsers", "other"}])
+        vocab.register_codebase("live", [{"parse", "other"}])
         vocab.register_codebase("gone", [{"parser"}])
         indices = vocab._get_vocab()
 
@@ -1799,10 +1846,10 @@ class TestFuzzyMatchSkipsRemovedTokens:
         assert vocab._get_doc_freq()["parser"] == 0
 
         after = vocab.vectorize_query("parsr", fuzzy_threshold=0.7)
-        assert after.indices == [indices["parsers"]]
+        assert after.indices == [indices["parse"]]
         total = vocab.total_docs
         idf = global_vocab_module.math.log((total + 1) / (1 + 1)) + 1
-        assert after.values == [idf * levenshtein_similarity("parsr", "parsers")]
+        assert after.values == [idf * levenshtein_similarity("parsr", "parse")]
         vocab.close()
 
     def test_no_fuzzy_match_without_live_candidate(self, tmp_path):
@@ -1851,9 +1898,9 @@ class TestFuzzyCandidateIndexLifecycle:
 
     def test_not_rebuilt_between_lookups_on_same_snapshot(self, tmp_path, index_builds):
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db", cache_ttl=3600)
-        vocab.register_codebase("cb", [{"parsers", "alpha"}])
+        vocab.register_codebase("cb", [{"parse", "alpha"}])
 
-        vocab.vectorize_query("alpha parsers")
+        vocab.vectorize_query("alpha parse")
         vocab.vectorize_query("parsr", fuzzy=False)
         assert index_builds == []
 
@@ -1868,7 +1915,7 @@ class TestFuzzyCandidateIndexLifecycle:
 
     def test_rebuilt_after_invalidation(self, tmp_path, index_builds):
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db", cache_ttl=3600)
-        vocab.register_codebase("cb", [{"parsers"}])
+        vocab.register_codebase("cb", [{"parse"}])
         vocab.vectorize_query("parsr", fuzzy_threshold=0.7)
         assert len(index_builds) == 1
 
@@ -1884,7 +1931,7 @@ class TestFuzzyCandidateIndexLifecycle:
 
     def test_rebuilt_after_ttl_expiry(self, tmp_path, index_builds):
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db", cache_ttl=3600)
-        vocab.register_codebase("cb", [{"parsers"}])
+        vocab.register_codebase("cb", [{"parse"}])
         vocab.vectorize_query("parsr", fuzzy_threshold=0.7)
         first_snapshot = vocab._vocab_cache
         assert len(index_builds) == 1
@@ -1932,13 +1979,13 @@ class TestFuzzyCandidateIndexLifecycle:
     def test_index_tied_to_both_snapshot_objects(self, tmp_path):
         """A cached index is not used with a doc_freq snapshot it was not built from."""
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db", cache_ttl=3600)
-        vocab.register_codebase("cb", [{"parser", "parsers"}])
+        vocab.register_codebase("cb", [{"parser", "parse"}])
         snapshot = vocab._get_vocab()
         doc_freq = vocab._get_doc_freq()
         assert vocab._find_fuzzy_match("parsr", snapshot, doc_freq, 0.7)[0] == "parser"
 
         newer_doc_freq = {**doc_freq, "parser": 0}
-        assert vocab._find_fuzzy_match("parsr", snapshot, newer_doc_freq, 0.7)[0] == "parsers"
+        assert vocab._find_fuzzy_match("parsr", snapshot, newer_doc_freq, 0.7)[0] == "parse"
         vocab.close()
 
     def test_index_for_superseded_snapshot_is_not_published(self, tmp_path):

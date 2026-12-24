@@ -1,9 +1,10 @@
 """Tests for storage/hash_registry module."""
 
+import concurrent.futures
 import tempfile
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
@@ -245,7 +246,6 @@ class TestHashRegistryThreadSafety:
 
     def test_concurrent_reads(self, registry):
         """Should handle concurrent reads."""
-        import concurrent.futures
 
         # Register some entries
         hashes = []
@@ -265,7 +265,6 @@ class TestHashRegistryThreadSafety:
 
     def test_concurrent_writes(self, registry):
         """Should handle concurrent writes."""
-        import concurrent.futures
 
         def write_entry(i):
             h = f"write{i:04d}" * 6 + "xx"

@@ -225,7 +225,7 @@ class TestIterAllResilience:
 
     def test_propagates_systemic_db_error(self, store, monkeypatch):
         """A systemic DB failure (e.g. locked) must propagate, not be swallowed
-        as a single bad row — otherwise a force reindex sees an empty corpus and
+        as a single bad row. Otherwise a force reindex sees an empty corpus and
         deletes every point."""
         store.create("alpha", "relates_to", "one")
 
@@ -377,6 +377,81 @@ class TestUpdateSourceStatusRefusesAllNone:
         )
         assert n == 1
         assert store.get_source_statistics()["by_status"].get("active") == 1
+
+
+class TestUpdateSourceStatusModifiesFacts:
+    """The index shows the status of a fact's sources, so a change makes it stale."""
+
+    @staticmethod
+    def _modified(store):
+        return {fact.id: fact.modified for fact in store.iter_all()}
+
+    def test_only_facts_whose_source_changes(self, store):
+        def source(content_hash, status=SourceStatus.ACTIVE):
+            return FactSource(
+                source_type=SourceType.DOCUMENT, content_hash=content_hash, status=status
+            )
+
+        changed = store.create("alice", "knows", "bob", source=source("report"))
+        store.add_source(changed.id, source("other"))
+        store.create("bob", "knows", "carol", source=source("report", SourceStatus.MODIFIED))
+        store.create("carol", "knows", "dave", source=source("other"))
+        store.create("dave", "knows", "erin")
+        before = self._modified(store)
+        _pause()
+
+        count = store.update_source_status(content_hash="report", new_status=SourceStatus.MODIFIED)
+        assert count == 2
+        after = self._modified(store)
+        assert {fact_id for fact_id in after if after[fact_id] != before[fact_id]} == {changed.id}
+        assert after[changed.id] > before[changed.id]
+
+        store.update_source_status(content_hash="report", new_status=SourceStatus.MODIFIED)
+        assert self._modified(store) == after
+
+    def test_no_other_process_writes_during_an_update(self, store, monkeypatch):
+        """Else the result could show an old status with the new time of modification."""
+        source = FactSource(source_type=SourceType.DOCUMENT, content_hash="report")
+        fact = store.create("alice", "knows", "bob", source=source)
+        read = store.read
+        with FactStore(db_path=store.db_path) as other:
+            other._get_conn().execute("PRAGMA busy_timeout = 1")
+
+            def read_while_another_process_writes(fact_id):
+                found = read(fact_id)
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.update_source_status(content_hash="report")
+                return found
+
+            monkeypatch.setattr(store, "read", read_while_another_process_writes)
+            updated = store.update(fact.id, context="new")
+            assert updated == read(fact.id)
+            assert other.update_source_status(content_hash="report") == 1
+        assert read(fact.id).modified > updated.modified
+
+    def test_rejected_update_changes_nothing(self, store):
+        fact = store.create("alice", "knows", "bob", valid_from=date(2024, 1, 1))
+        with pytest.raises(ValueError):
+            store.update(fact.id, context="new", valid_to=date(2023, 1, 1))
+        with FactStore(db_path=store.db_path) as other:  # The database is not left locked.
+            assert other.update(fact.id, confidence=0.5).context is None
+
+    def test_failure_changes_neither_table(self, store):
+        source = FactSource(source_type=SourceType.DOCUMENT, content_hash="report")
+        fact = store.create("alice", "knows", "bob", source=source)
+        store._get_conn().execute(
+            "CREATE TRIGGER fail BEFORE UPDATE ON fact_sources"
+            " BEGIN SELECT RAISE(ABORT, 'broken'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="broken"):
+            store.update_source_status(content_hash="report")
+        assert store.read(fact.id) == fact
+
+    def test_empty_content_hash_selects_no_other_source(self, store):
+        source = FactSource(source_type=SourceType.DOCUMENT, content_hash="report")
+        fact = store.create("alice", "knows", "bob", source=source)
+        assert store.update_source_status(content_hash="") == 0
+        assert store.read(fact.id) == fact
 
 
 class TestFindConnectionsFrontierDedup:

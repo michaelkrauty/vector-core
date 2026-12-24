@@ -19,16 +19,22 @@ Usage:
 """
 
 import atexit
+import functools
 import logging
 import sqlite3
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Concatenate, ParamSpec, TypeVar, cast
 
 logger = logging.getLogger(__name__)
+
+S = TypeVar("S", bound="ThreadSafeSQLiteStore")
+P = ParamSpec("P")
+R = TypeVar("R")
 
 # Track all ThreadSafeSQLiteStore instances for cleanup at exit
 # Using WeakSet so instances can still be garbage collected normally
@@ -97,6 +103,29 @@ class SQLiteConfig:
 DEFAULT_SQLITE_CONFIG = SQLiteConfig()
 
 
+def keeps_open(method: Callable[Concatenate[S, P], R]) -> Callable[Concatenate[S, P], R]:
+    """Mark a store method that may still run in one thread when another calls close().
+
+    Closing a connection while another thread uses it crashes the interpreter,
+    so close() then leaves it to the last such method to do so when it ends.
+    """
+
+    @functools.wraps(method)
+    def call(self: S, *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._use_lock:
+            self._users += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._use_lock:
+                self._users -= 1
+                if self._close_requested and not self._users:
+                    self._close_requested = False
+                    self._close_connections()
+
+    return call
+
+
 class ThreadSafeSQLiteStore:
     """Base class for thread-safe SQLite stores.
 
@@ -124,7 +153,7 @@ class ThreadSafeSQLiteStore:
             db_path: Path to SQLite database file
             config: SQLite configuration (uses defaults if None)
         """
-        global _atexit_registered
+        global _atexit_registered  # noqa: PLW0603
 
         self.db_path = db_path
         self._config = config or DEFAULT_SQLITE_CONFIG
@@ -132,6 +161,10 @@ class ThreadSafeSQLiteStore:
         self._conn_lock = threading.Lock()
         # Track all connections by thread ID for proper cleanup
         self._all_conns: dict[int, sqlite3.Connection] = {}
+        # Running methods marked with keeps_open, and whether to close after them
+        self._use_lock = threading.Lock()
+        self._users = 0
+        self._close_requested = False
 
         # Register this instance for cleanup at exit
         with _stores_lock:
@@ -221,7 +254,16 @@ class ThreadSafeSQLiteStore:
         """Close all database connections across all threads.
 
         Should be called during graceful shutdown. Safe to call multiple times.
+        No other thread may be using a connection, except in a method marked
+        with keeps_open, which then closes them when it ends.
         """
+        with self._use_lock:
+            if self._users:
+                self._close_requested = True
+            else:
+                self._close_connections()
+
+    def _close_connections(self) -> None:
         with self._conn_lock:
             for thread_id, conn in self._all_conns.items():
                 try:

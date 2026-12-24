@@ -3,7 +3,7 @@ Vector-core: Shared vector search infrastructure for MCP servers.
 
 Provides:
 - Dense embeddings via OpenAI-compatible APIs
-- Sparse embeddings via TF-IDF
+- BM25-weighted sparse embeddings
 - Hybrid search with RRF fusion
 - Qdrant vector storage
 - Persistent embedding cache
@@ -12,200 +12,396 @@ Provides:
 - Hash registry for document tracking
 """
 
-__version__ = "1.14.0"
+__version__ = "2.0.0"
 
-# Main exports for convenience
-from vector_core.config import (
-    EmbeddingProfileConfig,
-    clear_server_override,
-    get_embedding_config_path,
-    load_embedding_config,
-    profile_to_settings_kwargs,
-    resolve_profile_name,
-    set_active_profile,
-)
-from vector_core.embeddings.cache import EmbeddingCache
-from vector_core.embeddings.client import (
-    CircuitBreakerOpenError,
-    EmbeddingClient,
-    EmbeddingInputRejectedError,
-    EmbeddingInputTooLongError,
-    EmbeddingModalityError,
-    EmbeddingRequestTooLargeError,
-    EmbeddingServiceError,
-    EmbeddingSpan,
-)
-from vector_core.embeddings.global_vocab import GlobalVocabulary
-from vector_core.embeddings.identity import EmbeddingIdentity
-from vector_core.embeddings.limiter import GlobalRequestLimiter
-from vector_core.embeddings.media import (
-    EMBEDDING_DORMANT_KEY,
-    EMBEDDING_SOURCE_KEY,
-    ImagePart,
-    MediaStore,
-    MediaStoreGCResult,
-    MultimodalInput,
-    NormalizedImage,
-    TextPart,
-    build_embedding_source,
-    extract_media_shas,
-    normalize_image,
-    parse_embedding_source,
-)
-from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
-from vector_core.errors import (
-    CollectionError,
-    DatabaseConnectionError,
-    DatabaseError,
-    DatabaseIntegrityError,
-    DatabaseLockError,
-    ErrorCategory,
-    ErrorCode,
-    ErrorCollector,
-    ErrorSeverity,
-    IndexingError,
-    PointOperationError,
-    StorageError,
-    error_response,
-    format_error,
-    is_error_response,
-)
-from vector_core.facts import (
-    FACTS_CODEBASE_ID,
-    DuplicateFactError,
-    Fact,
-    FactError,
-    FactIndexer,
-    FactNotFoundError,
-    FactSource,
-    FactStore,
-    FactSummary,
-    IntegrityCheckResult,
-    SourceIntegrityManager,
-    SourceStatus,
-    SourceType,
-    compute_spo_hash,
-    generate_fact_text,
-)
-from vector_core.glossary import (
-    GlossaryEntry,
-    GlossaryEntrySummary,
-    GlossaryError,
-    GlossaryIndexer,
-    GlossaryNotFoundError,
-    GlossaryStore,
-    GlossaryToolHelper,
-    TermExistsError,
-)
-from vector_core.indexing.change_detect import ChangeDetector, ChangeSet
-from vector_core.indexing.discovery import DiscoveredFile, FileDiscovery, FileMetadata
-from vector_core.indexing.points import (
-    create_hybrid_point,
-    create_hybrid_point_with_key,
-    sparse_to_qdrant,
-)
-from vector_core.logging import (
-    CorrelationLogAdapter,
-    OperationMetrics,
-    clear_correlation_id,
-    get_correlation_id,
-    get_logger,
-    log_mcp_request,
-    log_mcp_response,
-    mcp_logged,
-    operation_timer,
-    set_correlation_id,
-)
-from vector_core.mcp import (
-    ToolRegistrationError,
-    log_registered_tools,
-    verify_tools_registered,
-)
-from vector_core.models import (
-    BasePayload,
-    ChunkPayloadMixin,
-    CodeChunkPayload,
-    CodeFilePayload,
-    NoteChunkPayload,
-    NotePayload,
-    payload_to_dict,
-)
-from vector_core.paths import (
-    clear_path_cache,
-    get_cache_dir,
-    get_lock_dir,
-)
-from vector_core.search.preprocess import (
-    ProcessedQuery,
-    QueryPreprocessor,
-    create_default_preprocessor,
-)
-from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
-from vector_core.storage import (
-    EmbeddingMigrationError,
-    GenerationInfo,
-    HashRegistry,
-    HybridSearcher,
-    MigrationPlan,
-    MigrationProgress,
-    MigrationResult,
-    PayloadIndexSchema,
-    PayloadSchemaType,
-    PointId,
-    QdrantConnectionError,
-    QdrantStorage,
-    RegistryEntry,
-    SearchResult,
-    generate_collection_name,
-    generate_point_id,
-    list_embedding_generations,
-    plan_embedding_migration,
-    prune_embedding_generations,
-    rollback_embedding_migration,
-    run_embedding_migration,
-)
-from vector_core.storage.embedding_sources import resolve_shared_embedding_input
-from vector_core.utils.async_helpers import (
-    AsyncSingleton,
-    SingletonInitError,
-    clear_init_locks,
-    get_async_init_lock,
-    sync_cleanup_wrapper,
-)
-from vector_core.utils.cache import CacheConfig, CacheStats, TTLCache
-from vector_core.utils.datetime import (
-    DEFAULT_DATETIME,
-    DEFAULT_TIMESTAMP,
-    now_utc,
-    parse_iso_datetime,
-    parse_payload_timestamps,
-)
-from vector_core.utils.hashing import compute_file_hash, hash_content
-from vector_core.utils.locking import (
-    LockManager,
-    async_file_lock,
-    cleanup_stale_locks,
-    file_lock,
-)
-from vector_core.utils.retry import (
-    RetryExhaustedError,
-    async_retry,
-    retry_operation,
-)
-from vector_core.utils.sentinel import (
-    UNSET,
-    UnsetType,
-    is_set,
-)
-from vector_core.utils.sync_singleton import SyncSingleton
-from vector_core.utils.validation import (
-    DEFAULT_MAX_LIMIT,
-    DEFAULT_MIN_LIMIT,
-    parse_uuid_or_none,
-    validate_directory_path,
-    validate_file_path,
-    validate_limit,
-    validate_uuid_string,
+from typing import TYPE_CHECKING
+
+from vector_core._lazy import lazy_exports
+
+if TYPE_CHECKING:
+    from vector_core.config import (
+        EmbeddingProfileConfig,
+        clear_server_override,
+        get_embedding_config_path,
+        load_embedding_config,
+        profile_to_settings_kwargs,
+        resolve_profile_name,
+        set_active_profile,
+    )
+    from vector_core.embeddings.cache import EmbeddingCache
+    from vector_core.embeddings.client import (
+        EmbeddingClient,
+        EmbeddingInputRejectedError,
+        EmbeddingInputTooLongError,
+        EmbeddingModalityError,
+        EmbeddingRequestTooLargeError,
+        EmbeddingSpan,
+    )
+    from vector_core.embeddings.global_vocab import GlobalVocabulary
+    from vector_core.embeddings.identity import EmbeddingIdentity
+    from vector_core.embeddings.limiter import GlobalRequestLimiter
+    from vector_core.embeddings.media import (
+        EMBEDDING_DORMANT_KEY,
+        EMBEDDING_SOURCE_KEY,
+        ImagePart,
+        MediaStore,
+        MediaStoreGCResult,
+        MultimodalInput,
+        NormalizedImage,
+        TextPart,
+        build_embedding_source,
+        extract_media_shas,
+        normalize_image,
+        parse_embedding_source,
+    )
+    from vector_core.embeddings.sparse import SparseVector, SparseVectorizer
+    from vector_core.errors import (
+        CircuitBreakerOpenError,
+        CollectionError,
+        DatabaseConnectionError,
+        DatabaseError,
+        DatabaseIntegrityError,
+        DatabaseLockError,
+        EmbeddingServiceError,
+        EmbeddingUnavailableError,
+        ErrorCategory,
+        ErrorCode,
+        ErrorCollector,
+        ErrorSeverity,
+        IndexingError,
+        PointOperationError,
+        StorageError,
+        error_response,
+        format_error,
+        is_error_response,
+    )
+    from vector_core.facts import (
+        FACTS_CODEBASE_ID,
+        DuplicateFactError,
+        Fact,
+        FactError,
+        FactIndexer,
+        FactNotFoundError,
+        FactSource,
+        FactStore,
+        FactSummary,
+        IntegrityCheckResult,
+        SourceIntegrityManager,
+        SourceStatus,
+        SourceType,
+        compute_spo_hash,
+        generate_fact_text,
+    )
+    from vector_core.glossary import (
+        GlossaryEntry,
+        GlossaryEntrySummary,
+        GlossaryError,
+        GlossaryIndexer,
+        GlossaryNotFoundError,
+        GlossaryStore,
+        TermExistsError,
+    )
+    from vector_core.indexing.change_detect import ChangeDetector, ChangeSet
+    from vector_core.indexing.discovery import DiscoveredFile, FileDiscovery, FileMetadata
+    from vector_core.indexing.points import (
+        create_hybrid_point,
+        create_hybrid_point_with_key,
+        sparse_to_qdrant,
+    )
+    from vector_core.logging import (
+        CorrelationLogAdapter,
+        OperationMetrics,
+        clear_correlation_id,
+        get_correlation_id,
+        get_logger,
+        log_mcp_request,
+        log_mcp_response,
+        mcp_logged,
+        operation_timer,
+        set_correlation_id,
+    )
+    from vector_core.mcp import (
+        ToolRegistrationError,
+        log_registered_tools,
+        mcp_error_result,
+        strip_tool_schema_titles,
+        verify_tools_registered,
+        wrap_mcp_error_envelope,
+    )
+    from vector_core.models import (
+        BasePayload,
+        ChunkPayloadMixin,
+        CodeChunkPayload,
+        CodeFilePayload,
+        NoteChunkPayload,
+        NotePayload,
+        payload_to_dict,
+    )
+    from vector_core.paths import (
+        clear_path_cache,
+        get_cache_dir,
+        get_lock_dir,
+    )
+    from vector_core.search.preprocess import (
+        ProcessedQuery,
+        QueryPreprocessor,
+        create_default_preprocessor,
+    )
+    from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
+    from vector_core.storage import (
+        EmbeddingMigrationError,
+        GenerationInfo,
+        HashRegistry,
+        HybridSearcher,
+        MigrationPlan,
+        MigrationProgress,
+        MigrationResult,
+        PayloadIndexSchema,
+        PayloadSchemaType,
+        PointId,
+        QdrantConnectionError,
+        QdrantStorage,
+        RegistryEntry,
+        SearchResult,
+        generate_collection_name,
+        generate_point_id,
+        list_embedding_generations,
+        plan_embedding_migration,
+        prune_embedding_generations,
+        rollback_embedding_migration,
+        run_embedding_migration,
+    )
+    from vector_core.storage.embedding_sources import resolve_shared_embedding_input
+    from vector_core.utils.async_helpers import (
+        AsyncSingleton,
+        SingletonInitError,
+        clear_init_locks,
+        get_async_init_lock,
+        sync_cleanup_wrapper,
+    )
+    from vector_core.utils.cache import CacheConfig, CacheStats, TTLCache
+    from vector_core.utils.datetime import (
+        DEFAULT_DATETIME,
+        DEFAULT_TIMESTAMP,
+        now_utc,
+        parse_iso_datetime,
+        parse_payload_timestamps,
+    )
+    from vector_core.utils.hashing import compute_file_hash, hash_content
+    from vector_core.utils.locking import (
+        LockManager,
+        async_file_lock,
+        cleanup_stale_locks,
+        file_lock,
+    )
+    from vector_core.utils.retry import (
+        RetryExhaustedError,
+        async_retry,
+        retry_operation,
+    )
+    from vector_core.utils.sentinel import (
+        UNSET,
+        UnsetType,
+        is_set,
+    )
+    from vector_core.utils.sync_singleton import SyncSingleton
+    from vector_core.utils.validation import (
+        DEFAULT_MAX_LIMIT,
+        DEFAULT_MIN_LIMIT,
+        parse_uuid_or_none,
+        validate_directory_path,
+        validate_file_path,
+        validate_limit,
+        validate_uuid_string,
+    )
+
+__getattr__, __dir__ = lazy_exports(
+    __name__,
+    {
+        "vector_core.config": (
+            "EmbeddingProfileConfig",
+            "clear_server_override",
+            "get_embedding_config_path",
+            "load_embedding_config",
+            "profile_to_settings_kwargs",
+            "resolve_profile_name",
+            "set_active_profile",
+        ),
+        "vector_core.embeddings.cache": ("EmbeddingCache",),
+        "vector_core.embeddings.client": (
+            "EmbeddingClient",
+            "EmbeddingInputRejectedError",
+            "EmbeddingInputTooLongError",
+            "EmbeddingModalityError",
+            "EmbeddingRequestTooLargeError",
+            "EmbeddingSpan",
+        ),
+        "vector_core.embeddings.global_vocab": ("GlobalVocabulary",),
+        "vector_core.embeddings.identity": ("EmbeddingIdentity",),
+        "vector_core.embeddings.limiter": ("GlobalRequestLimiter",),
+        "vector_core.embeddings.media": (
+            "EMBEDDING_DORMANT_KEY",
+            "EMBEDDING_SOURCE_KEY",
+            "ImagePart",
+            "MediaStore",
+            "MediaStoreGCResult",
+            "MultimodalInput",
+            "NormalizedImage",
+            "TextPart",
+            "build_embedding_source",
+            "extract_media_shas",
+            "normalize_image",
+            "parse_embedding_source",
+        ),
+        "vector_core.embeddings.sparse": ("SparseVector", "SparseVectorizer"),
+        "vector_core.errors": (
+            "CircuitBreakerOpenError",
+            "CollectionError",
+            "DatabaseConnectionError",
+            "DatabaseError",
+            "DatabaseIntegrityError",
+            "DatabaseLockError",
+            "EmbeddingServiceError",
+            "EmbeddingUnavailableError",
+            "ErrorCategory",
+            "ErrorCode",
+            "ErrorCollector",
+            "ErrorSeverity",
+            "IndexingError",
+            "PointOperationError",
+            "StorageError",
+            "error_response",
+            "format_error",
+            "is_error_response",
+        ),
+        "vector_core.facts": (
+            "FACTS_CODEBASE_ID",
+            "DuplicateFactError",
+            "Fact",
+            "FactError",
+            "FactIndexer",
+            "FactNotFoundError",
+            "FactSource",
+            "FactStore",
+            "FactSummary",
+            "IntegrityCheckResult",
+            "SourceIntegrityManager",
+            "SourceStatus",
+            "SourceType",
+            "compute_spo_hash",
+            "generate_fact_text",
+        ),
+        "vector_core.glossary": (
+            "GlossaryEntry",
+            "GlossaryEntrySummary",
+            "GlossaryError",
+            "GlossaryIndexer",
+            "GlossaryNotFoundError",
+            "GlossaryStore",
+            "TermExistsError",
+        ),
+        "vector_core.indexing.change_detect": ("ChangeDetector", "ChangeSet"),
+        "vector_core.indexing.discovery": ("DiscoveredFile", "FileDiscovery", "FileMetadata"),
+        "vector_core.indexing.points": (
+            "create_hybrid_point",
+            "create_hybrid_point_with_key",
+            "sparse_to_qdrant",
+        ),
+        "vector_core.logging": (
+            "CorrelationLogAdapter",
+            "OperationMetrics",
+            "clear_correlation_id",
+            "get_correlation_id",
+            "get_logger",
+            "log_mcp_request",
+            "log_mcp_response",
+            "mcp_logged",
+            "operation_timer",
+            "set_correlation_id",
+        ),
+        "vector_core.mcp": (
+            "ToolRegistrationError",
+            "log_registered_tools",
+            "mcp_error_result",
+            "strip_tool_schema_titles",
+            "verify_tools_registered",
+            "wrap_mcp_error_envelope",
+        ),
+        "vector_core.models": (
+            "BasePayload",
+            "ChunkPayloadMixin",
+            "CodeChunkPayload",
+            "CodeFilePayload",
+            "NoteChunkPayload",
+            "NotePayload",
+            "payload_to_dict",
+        ),
+        "vector_core.paths": ("clear_path_cache", "get_cache_dir", "get_lock_dir"),
+        "vector_core.search.preprocess": (
+            "ProcessedQuery",
+            "QueryPreprocessor",
+            "create_default_preprocessor",
+        ),
+        "vector_core.settings": ("VectorCoreSettings", "VectorCoreSettingsMixin", "settings"),
+        "vector_core.storage": (
+            "EmbeddingMigrationError",
+            "GenerationInfo",
+            "HashRegistry",
+            "HybridSearcher",
+            "MigrationPlan",
+            "MigrationProgress",
+            "MigrationResult",
+            "PayloadIndexSchema",
+            "PayloadSchemaType",
+            "PointId",
+            "QdrantConnectionError",
+            "QdrantStorage",
+            "RegistryEntry",
+            "SearchResult",
+            "generate_collection_name",
+            "generate_point_id",
+            "list_embedding_generations",
+            "plan_embedding_migration",
+            "prune_embedding_generations",
+            "rollback_embedding_migration",
+            "run_embedding_migration",
+        ),
+        "vector_core.storage.embedding_sources": ("resolve_shared_embedding_input",),
+        "vector_core.utils.async_helpers": (
+            "AsyncSingleton",
+            "SingletonInitError",
+            "clear_init_locks",
+            "get_async_init_lock",
+            "sync_cleanup_wrapper",
+        ),
+        "vector_core.utils.cache": ("CacheConfig", "CacheStats", "TTLCache"),
+        "vector_core.utils.datetime": (
+            "DEFAULT_DATETIME",
+            "DEFAULT_TIMESTAMP",
+            "now_utc",
+            "parse_iso_datetime",
+            "parse_payload_timestamps",
+        ),
+        "vector_core.utils.hashing": ("compute_file_hash", "hash_content"),
+        "vector_core.utils.locking": (
+            "LockManager",
+            "async_file_lock",
+            "cleanup_stale_locks",
+            "file_lock",
+        ),
+        "vector_core.utils.retry": ("RetryExhaustedError", "async_retry", "retry_operation"),
+        "vector_core.utils.sentinel": ("UNSET", "UnsetType", "is_set"),
+        "vector_core.utils.sync_singleton": ("SyncSingleton",),
+        "vector_core.utils.validation": (
+            "DEFAULT_MAX_LIMIT",
+            "DEFAULT_MIN_LIMIT",
+            "parse_uuid_or_none",
+            "validate_directory_path",
+            "validate_file_path",
+            "validate_limit",
+            "validate_uuid_string",
+        ),
+    },
 )
 
 __all__ = [
@@ -219,6 +415,7 @@ __all__ = [
     "EmbeddingClient",
     "EmbeddingServiceError",
     "CircuitBreakerOpenError",
+    "EmbeddingUnavailableError",
     "EmbeddingCache",
     "EmbeddingIdentity",
     "GlobalRequestLimiter",
@@ -281,7 +478,6 @@ __all__ = [
     # Glossary
     "GlossaryStore",
     "GlossaryIndexer",
-    "GlossaryToolHelper",
     "GlossaryEntry",
     "GlossaryEntrySummary",
     "GlossaryError",
@@ -395,4 +591,7 @@ __all__ = [
     "verify_tools_registered",
     "log_registered_tools",
     "ToolRegistrationError",
+    "mcp_error_result",
+    "strip_tool_schema_titles",
+    "wrap_mcp_error_envelope",
 ]

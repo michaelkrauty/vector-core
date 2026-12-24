@@ -54,5 +54,5 @@ Thumbs.db
 .env.local
 *.local
 
-# Lockfiles (library — consumers resolve their own deps)
+# Lockfiles (a library, so consumers resolve their own deps)
 uv.lock

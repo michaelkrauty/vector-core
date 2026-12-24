@@ -291,5 +291,5 @@ def test_selection_rejects_invalid_profile_values_without_writing(config: Path) 
         set_active_profile("broken", path=config)
     assert config.read_text() == text
     with pytest.raises(ValueError, match="profile 'broken'"):
-        set_active_profile("broken", service_name="mcp-docs", path=config)
+        set_active_profile("broken", service_name="docs", path=config)
     assert config.read_text() == text

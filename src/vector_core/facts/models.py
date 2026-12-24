@@ -1,7 +1,7 @@
 """Facts data models and exceptions.
 
 This module provides shared fact models for knowledge graph storage.
-Used by mcp-notes for personal knowledge and mcp-docs for document facts.
+Facts can come from personal notes as well as from documents.
 """
 
 import hashlib
@@ -36,7 +36,7 @@ class DuplicateFactError(FactError):
         )
 
 
-class SourceType(str, Enum):
+class SourceType(str, Enum):  # noqa: UP042 - StrEnum changes str() of the members
     """Source types for facts."""
 
     NOTE = "note"
@@ -45,7 +45,7 @@ class SourceType(str, Enum):
     MANUAL = "manual"
 
 
-class SourceStatus(str, Enum):
+class SourceStatus(str, Enum):  # noqa: UP042 - StrEnum changes str() of the members
     """Status of a fact source."""
 
     ACTIVE = "active"

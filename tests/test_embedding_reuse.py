@@ -425,7 +425,7 @@ def test_limiter_rejects_mixed_capacities_for_one_scope(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_limiter_wraps_each_retry_attempt_not_retry_sleep() -> None:
-    client = EmbeddingClient(dim=2, global_concurrency=1)
+    client = EmbeddingClient(dim=2, global_concurrency=1, document_retry_timeout=2)
     attempts: list[str] = []
 
     @asynccontextmanager

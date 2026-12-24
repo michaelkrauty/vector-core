@@ -18,7 +18,7 @@ import asyncio
 import functools
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any, ParamSpec, TypeVar
+from typing import ParamSpec, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ class RetryExhaustedError(Exception):
         self.last_error = last_error
 
 
-def async_retry(
+def async_retry(  # noqa: PLR0917
     max_retries: int = 3,
     retry_exceptions: tuple[type[Exception], ...] = (Exception,),
     initial_delay: float = 1.0,
@@ -101,7 +101,7 @@ def async_retry(
     return decorator
 
 
-async def retry_operation(
+async def retry_operation(  # noqa: PLR0917
     operation: Callable[[], Awaitable[R]],
     max_retries: int = 3,
     retry_exceptions: tuple[type[Exception], ...] = (Exception,),
