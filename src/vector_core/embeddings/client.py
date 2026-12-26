@@ -926,7 +926,9 @@ class EmbeddingClient:
     async def _send(self, payload: dict[str, Any], operation_name: str) -> httpx.Response:
         """POST a request body, retrying while the service is unavailable and the budget lasts.
 
-        The first slot wait gets the request timeout even without retries. No retry
+        The first slot wait gets the request timeout even without retries, and a
+        document request's the whole budget if that is longer: all slots being
+        busy is no fault, and failing would abort the indexing run. No retry
         starts, or waits for its turn, after the budget has passed; an attempt
         under way gets its own request timeout. Document requests also wait
         for an open circuit, since indexing should outlast an outage in which
@@ -942,7 +944,9 @@ class EmbeddingClient:
             try:
                 self._check_circuit()
                 client = await self._get_client()
-                rest = self.timeout if failure is None else deadline - time.monotonic()
+                rest = deadline - time.monotonic()
+                if failure is None:
+                    rest = self.timeout if interactive else max(self.timeout, rest)
                 async with (
                     asyncio.timeout(rest) as limit,
                     self._request_limiter.acquire(interactive=interactive),
