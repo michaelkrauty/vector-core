@@ -241,6 +241,39 @@ async def test_multimodal_to_multimodal_reembeds_from_the_store(storage, isolate
     assert len(media_urls(again)) == 2
 
 
+@pytest.mark.parametrize("image", [True, False])
+async def test_finalizer_accepts_media_without_sparse_and_ignores_metadata(
+    storage, isolated, image
+):
+    await seed(storage, isolated)
+
+    async def finalize(target):
+        client = await storage.get_client()
+        await client.delete_vectors(target, ["dense", "sparse"], points=[0])
+
+    result = await run_embedding_migration(
+        storage, "corpus", embedder("A", image=image), text, finalize_candidate=finalize
+    )
+    points = await records(storage, result.target_collection)
+    check = assert_live if image else assert_dormant
+    check(points[3], sparse=False)
+
+
+async def test_finalizer_cannot_exempt_live_media_by_marking_it_dormant(storage, isolated):
+    await seed(storage, isolated)
+
+    async def finalize(target):
+        client = await storage.get_client()
+        await client.delete_vectors(target, ["dense"], points=[3])
+        await client.set_payload(target, {EMBEDDING_DORMANT_KEY: True}, points=[3])
+
+    with pytest.raises(EmbeddingMigrationError, match="dormant"):
+        await run_embedding_migration(
+            storage, "corpus", embedder("A"), text, finalize_candidate=finalize
+        )
+    assert await active_embedding_collection(storage, "corpus") == "corpus"
+
+
 async def test_dormant_count_includes_media_added_during_the_build(storage, isolated, monkeypatch):
     sha, _ = await seed(storage, isolated)
     original = migration._copy_points
@@ -424,7 +457,7 @@ def test_media_gc_keeps_blobs_of_retained_generations(
         if name != "recent":
             os.utime(isolated.path_for(sha), (old_time, old_time))
     storage.close = AsyncMock()  # type: ignore[method-assign]
-    monkeypatch.setattr(cli_commands, "QdrantStorage", lambda **kwargs: storage)
+    monkeypatch.setattr(cli_commands.backend, "QdrantStorage", lambda **kwargs: storage)
     argv = ["media", "gc", "--json", "--data-dir", str(tmp_path / "data")]
 
     assert cli.main(argv) == 0

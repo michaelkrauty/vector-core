@@ -53,6 +53,8 @@ extra:
 pip install -e . --group dev   # pip 25.1+
 ```
 
+Tests use temporary data and skip Qdrant integration by default. To run the full suite, set `VECTOR_CORE_TEST_QDRANT_URL` to a disposable Qdrant instance. The tests create and delete collections there and do not use `VECTOR_QDRANT_URL`.
+
 Image normalization for multimodal embeddings needs Pillow, from the `media` extra:
 
 ```bash
@@ -87,7 +89,7 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_DIM` | `0` | Embedding dimensions. `0` = auto-detect at runtime. Common values: 384, 768, 1024, 1536, 4096 |
 | `VECTOR_EMBEDDING_BATCH_SIZE` | `8` | Number of texts per embedding API request |
 | `VECTOR_EMBEDDING_CONCURRENCY` | `2` | Max concurrent embedding API requests |
-| `VECTOR_EMBEDDING_TIMEOUT` | `120` | Timeout in seconds for embedding API requests |
+| `VECTOR_EMBEDDING_TIMEOUT` | `120` | Seconds allowed for the first request slot, and separately for each complete HTTP attempt |
 | `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` | `600` | How long a document request keeps retrying while the backend is unavailable; `0` disables retries |
 | `VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS` | `5` | The same for a query request |
 | `VECTOR_EMBEDDING_MAX_TEXT_CHARS` | `None` | Optional complete formatted input character limit; oversized inputs are rejected |
@@ -164,6 +166,8 @@ cache_namespace = "large-v1"
 ```
 
 Profile keys are the `VECTOR_EMBEDDING_*` settings in lower case without the prefix. Environment variables override an implicitly loaded profile, while a profile selected explicitly in code or with `--profile` takes precedence over embedding environment variables. If `VECTOR_EMBEDDING_MODEL` names a different model and no profile is selected explicitly, the profile is ignored with a warning. A server uses its `[servers]` override when its settings class sets `embedding_service_name`.
+
+`vector-core-embed profile use NAME` can replace a broken selection if the file still parses and `NAME` is valid. The command validates the selected profile independently of the current one and the environment. Profile edits share a lock beside the resolved file, so concurrent changes to different server overrides do not overwrite each other. Leave the `.lock` file in place.
 
 ### Cache
 
@@ -245,7 +249,7 @@ All asynchronous and synchronous methods that embed text accept `role="document"
 
 Embedding methods preserve every input character and return exactly one vector per input, or raise an error. They never truncate or implicitly average multiple spans. Formatting profiles do not infer a model's deployed capacity. Configure any character, byte, or token limits explicitly; all include the role prefix. An oversized input raises `EmbeddingInputTooLongError`, a `ValueError`, before it is sent. Backend HTTP 400/422 responses raise `EmbeddingInputRejectedError`, also a `ValueError`, so applications do not mistake rejected input for an outage and silently fall back to sparse search. A backend that is unreachable, times out or answers 429, 502, 503 or 504 is retried until the retry budget of the request's role is spent, then `EmbeddingUnavailableError` is raised. Any other 5xx response is not retried. It raises that error at once for a query, but for a document only if it opens the circuit breaker, since a single one may be about that document. `EmbeddingUnavailableError` is a `CircuitBreakerOpenError`, which a query raises without a request while the backend is known to be down, so one handler covers every outage and can fall back to sparse search. An attempt under way is not cut short, since a backend that loads its model on demand may need longer for the first answer; it may take up to `VECTOR_EMBEDDING_TIMEOUT`. Empty strings are invalid; nonempty whitespace is retained so source spans remain lossless. Consumers should separately validate blank user queries.
 
-Document requests wait for the backend for up to ten minutes by default. Pass a shorter `retry_timeout` to a write that someone waits for, or that holds a lock. Every embedding method accepts it, as do `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`:
+Document requests retry for up to ten minutes by default. This budget limits when a retry can start, not the total time of a call. Even with retries off, the first request can wait for a slot and then make one HTTP attempt, each bounded by `VECTOR_EMBEDDING_TIMEOUT`. Pass a shorter `retry_timeout` to a write that someone waits for, or that holds a lock. Every embedding method accepts it, as do `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`:
 
 ```python
 vector = await client.embed_single("a new note", retry_timeout=10)  # Seconds, for this call only
@@ -287,8 +291,11 @@ the cache holds the text of neither documents nor queries. Values are stored as
 binary float32 vectors, those of each request as soon as it completes, so a run
 that fails halfway does not embed them again. If the configured dimension is `0`,
 the first request infers it and populates the cache; later calls can read it.
-Cache I/O errors fail open and do not prevent embedding requests. The global limit
-covers only active HTTP attempts, not cache hits or retry backoff.
+Cache I/O errors do not prevent embedding requests. A query skips a cache write if
+another process is writing. Concurrent calls to `embed_single_cached()` with the
+same input, role, instruction and retry budget share one request, including a
+service failure. A later call can try again. The global limit covers only active
+HTTP attempts, not cache hits or retry backoff.
 
 ### Hybrid search
 
@@ -302,7 +309,7 @@ results = await searcher.search(
 )
 ```
 
-Both searches rank their candidates, and a result scores `dense_weight / (rrf_k + rank) + sparse_weight / (rrf_k + rank)`, with ranks counted from 1. Equal scores are ordered by ID.
+Both searches rank their candidates, and a result scores `dense_weight / (rrf_k + rank) + sparse_weight / (rrf_k + rank)`, with ranks counted from 1. Equal scores within the candidate window are ordered by ID before the result limit is applied. A tie can require an extra score lookup. Points outside the prefetched candidates do not participate.
 
 ### Keyword search
 
@@ -371,13 +378,15 @@ vector-core-embed status                                 # list generations
 
 The build does not block readers or writers; writers wait only for the final catch-up. An interrupted build resumes on the next `migrate`. Publishing makes running clients of the old model fail closed, so restart them promptly. To prepare ahead of time, use `--build-only` and publish later. An index whose points must be rebuilt by its server's `finalize_candidate` callback must be migrated by that server if `plan` reports missing text.
 
+Before switching the active alias, the writer records that the generation may have been published. If the first switch times out and the alias is missing, reads refuse to fall back to a potentially stale collection. Stop writers, check `status`, and verify which generation should be active before restoring the alias. A confirmed rejection of the switch leaves the previous collection available.
+
 ```bash
 vector-core-embed rollback my_collection --profile small  # return to the previous generation
 vector-core-embed prune                                   # dry run; --apply deletes
 vector-core-embed cache purge --namespace small-v1        # dry run; --apply deletes
 ```
 
-Rollback embeds only points added or changed since the migration and needs no profile if there are none. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration.
+Rollback reuses complete, unchanged fragment groups. Supply a profile if any sources are new or changed, or if a retained group needs its vectors repaired. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration.
 
 `plan` and `migrate` warn when sources with damaged fragments, or without recoverable text or a sparse vector, would keep the result from being published. `migrate` embeds as many sources at once as fill every request slot of the backend (batch size times concurrency); `--batch-points` sets another number.
 

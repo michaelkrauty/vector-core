@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from vector_core import __version__, cli, cli_commands
+from vector_core import __version__, cli, embeddings, storage
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.errors import EmbeddingUnavailableError
@@ -129,15 +129,15 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> Harness:
         if key.upper().startswith("VECTOR_EMBEDDING_") and key != "VECTOR_EMBEDDING_CONFIG":
             monkeypatch.delenv(key)
     fake = Harness()
-    monkeypatch.setattr(cli_commands, "QdrantStorage", fake.storage)
+    monkeypatch.setattr(storage, "QdrantStorage", fake.storage)
     monkeypatch.setattr(
-        cli_commands, "EmbeddingClient", SimpleNamespace(from_settings=fake.embedder)
+        embeddings, "EmbeddingClient", SimpleNamespace(from_settings=fake.embedder)
     )
-    monkeypatch.setattr(cli_commands, "plan_embedding_migration", fake.run_plan)
-    monkeypatch.setattr(cli_commands, "run_embedding_migration", fake.run_migrate)
-    monkeypatch.setattr(cli_commands, "rollback_embedding_migration", fake.run_rollback)
-    monkeypatch.setattr(cli_commands, "list_embedding_generations", fake.run_list)
-    monkeypatch.setattr(cli_commands, "prune_embedding_generations", fake.run_prune)
+    monkeypatch.setattr(storage, "plan_embedding_migration", fake.run_plan)
+    monkeypatch.setattr(storage, "run_embedding_migration", fake.run_migrate)
+    monkeypatch.setattr(storage, "rollback_embedding_migration", fake.run_rollback)
+    monkeypatch.setattr(storage, "list_embedding_generations", fake.run_list)
+    monkeypatch.setattr(storage, "prune_embedding_generations", fake.run_prune)
     return fake
 
 
@@ -502,6 +502,21 @@ def run_process(*argv: str) -> subprocess.CompletedProcess[str]:
 def test_invalid_environment_does_not_affect_commands_without_settings(argv: list[str]) -> None:
     result = run_process(*argv)
     assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_local_commands_do_not_import_network_clients() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from vector_core.cli import main\n"
+            "import sys\n"
+            "assert main(['profile', 'list']) == 0\n"
+            "assert main(['cache', 'stats']) == 0\n"
+            "assert not {'qdrant_client', 'httpx'} & sys.modules.keys()\n",
+        ],
+        check=True,
+    )
 
 
 @pytest.mark.parametrize("argv", [["status"], ["cache", "stats"], ["profile", "show"]])

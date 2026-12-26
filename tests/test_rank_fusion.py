@@ -52,6 +52,13 @@ def test_rrf_tie_break_is_deterministic_by_best_rank_then_key() -> None:
     assert [result.key for result in fused] == ["b", "c", "a"]
 
 
+def test_rrf_prefers_best_rank_even_when_the_other_key_sorts_first() -> None:
+    fused = reciprocal_rank_fusion(
+        [["b"], ["c", "a"]], key=str, weights=[11, 12], k=10, limit=2
+    )
+    assert [result.key for result in fused] == ["c", "b"]
+
+
 def test_rrf_limit_is_clamped_to_at_least_one() -> None:
     """Limit 0 still returns the top item instead of surprising empty output."""
     fused = reciprocal_rank_fusion(

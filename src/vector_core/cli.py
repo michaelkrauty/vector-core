@@ -181,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _main(argv: Sequence[str]) -> int:
     args = _parser(argv).parse_args(argv)
-    # Loads every backend, so it waits until the arguments are known to be valid.
+    # Parse help and usage without importing the settings or storage layers.
     from vector_core import cli_commands  # noqa: PLC0415
 
     command = getattr(cli_commands, args.run)

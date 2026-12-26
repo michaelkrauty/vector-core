@@ -1,5 +1,7 @@
 """The commands of vector-core-embed. See cli.py for their arguments."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import logging
@@ -13,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
+from vector_core import embeddings
+from vector_core import storage as backend
 from vector_core.cli_utils import emit_json, sanitize_terminal_text
 from vector_core.config import (
     EmbeddingProfileConfig,
@@ -27,26 +30,10 @@ from vector_core.config import (
     set_active_profile,
 )
 from vector_core.embeddings.cache import EmbeddingCache
-from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.media import MediaStore
 from vector_core.errors import EmbeddingServiceError, public_url
 from vector_core.settings import VectorCoreSettings, settings
-from vector_core.storage.embedding_migration import (
-    EmbeddingMigrationError,
-    GenerationInfo,
-    MigrationPlan,
-    MigrationProgress,
-    MigrationResult,
-    _EmbedderRequiredError,
-    list_embedding_generations,
-    plan_embedding_migration,
-    prune_embedding_generations,
-    referenced_media,
-    rollback_embedding_migration,
-    run_embedding_migration,
-)
-from vector_core.storage.qdrant import QdrantConnectionError, QdrantStorage
 
 _PROGRESS_INTERVAL = 2.0
 
@@ -76,11 +63,18 @@ def _reading_config() -> Iterator[None]:
 
 def error_code(error: Exception) -> str:
     """Name what failed, for a caller that reads errors as JSON."""
+    from qdrant_client.http.exceptions import (  # noqa: PLC0415
+        ResponseHandlingException,
+        UnexpectedResponse,
+    )
+
     if isinstance(error, EmbeddingServiceError):
         return "embedding_service_error"
-    if isinstance(error, (QdrantConnectionError, ResponseHandlingException, UnexpectedResponse)):
+    if isinstance(
+        error, (backend.QdrantConnectionError, ResponseHandlingException, UnexpectedResponse)
+    ):
         return "qdrant_error"
-    if isinstance(error, EmbeddingMigrationError):
+    if isinstance(error, backend.EmbeddingMigrationError):
         return "migration_failed"
     return "internal_error"
 
@@ -171,9 +165,9 @@ def _warn_overrides(
 
 
 @asynccontextmanager
-async def _open_storage(args: argparse.Namespace) -> AsyncIterator[QdrantStorage]:
+async def _open_storage(args: argparse.Namespace) -> AsyncIterator[backend.QdrantStorage]:
     with _reading_config():
-        storage = QdrantStorage(url=args.qdrant_url, api_key=args.qdrant_api_key)
+        storage = backend.QdrantStorage(url=args.qdrant_url, api_key=args.qdrant_api_key)
     try:
         yield storage
     finally:
@@ -181,9 +175,11 @@ async def _open_storage(args: argparse.Namespace) -> AsyncIterator[QdrantStorage
 
 
 @asynccontextmanager
-async def _open_embedder(args: argparse.Namespace) -> AsyncIterator[EmbeddingClient]:
+async def _open_embedder(args: argparse.Namespace) -> AsyncIterator[embeddings.EmbeddingClient]:
     with _reading_config():
-        embedder = EmbeddingClient.from_settings(_load_settings(args.profile, args.service))
+        embedder = embeddings.EmbeddingClient.from_settings(
+            _load_settings(args.profile, args.service)
+        )
     try:
         yield embedder
     finally:
@@ -293,7 +289,7 @@ def _identity_text(identity: EmbeddingIdentity | None) -> str:
     return text
 
 
-def _generation_data(info: GenerationInfo) -> dict[str, Any]:
+def _generation_data(info: backend.GenerationInfo) -> dict[str, Any]:
     identity = info.identity
     return {
         **{key: value for key, value in asdict(info).items() if key != "identity"},
@@ -303,7 +299,7 @@ def _generation_data(info: GenerationInfo) -> dict[str, Any]:
     }
 
 
-def _generation_text(info: GenerationInfo) -> str:
+def _generation_text(info: backend.GenerationInfo) -> str:
     return (
         f"{'*' if info.active else ' '} {info.logical_name} {info.collection} state={info.state} "
         f"epoch={info.epoch} model={_identity_text(info.identity)} points={info.points} "
@@ -317,7 +313,7 @@ async def status(args: argparse.Namespace) -> int:
         config = load_embedding_config()
     path = get_embedding_config_path()
     async with _open_storage(args) as storage:
-        generations = await list_embedding_generations(storage, args.logical_name)
+        generations = await backend.list_embedding_generations(storage, args.logical_name)
     active = config.active if config else None
     _emit(
         args,
@@ -336,13 +332,19 @@ async def status(args: argparse.Namespace) -> int:
 
 
 async def _make_plan(
-    storage: QdrantStorage, name: str, embedder: EmbeddingClient, *, preflight: bool = True
-) -> MigrationPlan:
+    storage: backend.QdrantStorage,
+    name: str,
+    embedder: embeddings.EmbeddingClient,
+    *,
+    preflight: bool = True,
+) -> backend.MigrationPlan:
     # The plan's own log records would repeat the warnings below.
     plan_logger = logging.getLogger("vector_core.storage.embedding_migration.plan")
     plan_logger.disabled = True
     try:
-        plan = await plan_embedding_migration(storage, name, embedder, preflight_check=preflight)
+        plan = await backend.plan_embedding_migration(
+            storage, name, embedder, preflight_check=preflight
+        )
     finally:
         plan_logger.disabled = False
     if plan.reverts_superseded:
@@ -395,12 +397,12 @@ async def plan(args: argparse.Namespace) -> int:
     return 0
 
 
-def _progress_printer() -> Callable[[MigrationProgress], None]:
+def _progress_printer() -> Callable[[backend.MigrationProgress], None]:
     started = time.monotonic()
     last_time = 0.0
     last_stage = ""
 
-    def report(progress: MigrationProgress) -> None:
+    def report(progress: backend.MigrationProgress) -> None:
         nonlocal last_time, last_stage
         now = time.monotonic()
         done = progress.copied_sources >= progress.total_sources
@@ -417,7 +419,7 @@ def _progress_printer() -> Callable[[MigrationProgress], None]:
     return report
 
 
-def _emit_result(args: argparse.Namespace, result: MigrationResult) -> None:
+def _emit_result(args: argparse.Namespace, result: backend.MigrationResult) -> None:
     _emit(
         args,
         {**asdict(result), "identity": _identity_data(result.identity)},
@@ -438,7 +440,7 @@ async def migrate(args: argparse.Namespace) -> int:
             raise UsageError(f"no collection named {args.logical_name!r}")
         if plan.reverts_superseded and not args.allow_rollback:
             raise UsageError("refusing to migrate back to a superseded embedding model")
-        result = await run_embedding_migration(
+        result = await backend.run_embedding_migration(
             storage,
             args.logical_name,
             embedder,
@@ -456,18 +458,20 @@ async def migrate(args: argparse.Namespace) -> int:
 
 
 async def rollback(args: argparse.Namespace) -> int:
+    from vector_core.storage.embedding_migration import _EmbedderRequiredError  # noqa: PLC0415
+
     async with _open_storage(args) as storage:
         if args.profile is not None or args.service is not None:
             async with _open_embedder(args) as embedder:
-                result = await rollback_embedding_migration(
+                result = await backend.rollback_embedding_migration(
                     storage, args.logical_name, target_collection=args.target, embedder=embedder
                 )
         else:
             try:
-                result = await rollback_embedding_migration(
+                result = await backend.rollback_embedding_migration(
                     storage, args.logical_name, target_collection=args.target, embedder=None
                 )
-            except EmbeddingMigrationError as error:
+            except backend.EmbeddingMigrationError as error:
                 if isinstance(error, _EmbedderRequiredError) or isinstance(
                     error.__cause__, _EmbedderRequiredError
                 ):
@@ -484,7 +488,7 @@ async def rollback(args: argparse.Namespace) -> int:
 
 async def prune(args: argparse.Namespace) -> int:
     async with _open_storage(args) as storage:
-        pruned = await prune_embedding_generations(
+        pruned = await backend.prune_embedding_generations(
             storage,
             args.logical_name,
             keep_retained=args.keep,
@@ -506,6 +510,8 @@ async def prune(args: argparse.Namespace) -> int:
 
 
 async def media_gc(args: argparse.Namespace) -> int:
+    from vector_core.storage.embedding_migration import referenced_media  # noqa: PLC0415
+
     async with _open_storage(args) as storage:
         referenced = await referenced_media(storage)
     store = MediaStore((args.data_dir or settings.shared_data_dir).expanduser() / "media")

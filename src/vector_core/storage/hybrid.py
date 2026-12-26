@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Any, TypeVar, cast
 
+from qdrant_client import AsyncQdrantClient
 from qdrant_client.local.payload_value_extractor import value_by_key
 from qdrant_client.models import (
     FieldCondition,
@@ -22,9 +23,10 @@ from qdrant_client.models import (
 )
 
 from vector_core.embeddings.sparse import SparseVector
-from vector_core.search.rank_fusion import reciprocal_rank_fusion
+from vector_core.search.rank_fusion import _fuse_ranked_lists
 from vector_core.settings import settings
 from vector_core.storage.qdrant import QdrantStorage
+from vector_core.utils.async_helpers import _gather_requests
 
 T = TypeVar("T", ScoredPoint, PointGroup)
 
@@ -34,7 +36,7 @@ def _stable_ties(ranked: Sequence[T], score: Callable[[T], float]) -> list[T]:
     return [
         item
         for _, tied in groupby(ranked, key=score)
-        for item in sorted(tied, key=lambda item: str(item.id))
+        for item in sorted(tied, key=lambda item: (str(item.id), type(item.id).__name__))
     ]
 
 
@@ -49,6 +51,9 @@ class SearchResult:
     id: int | str
     score: float
     payload: dict[str, Any]
+
+
+R = TypeVar("R", ScoredPoint, SearchResult)
 
 
 class HybridSearcher:
@@ -87,12 +92,14 @@ class HybridSearcher:
 
     def _weighted_rrf(
         self,
-        dense_results: list[ScoredPoint],
-        sparse_results: list[ScoredPoint],
+        dense_results: list[R],
+        sparse_results: list[R],
         dense_weight: float,
         sparse_weight: float,
         k: int,
-    ) -> list[tuple[ScoredPoint, float]]:
+        *,
+        limit: int | None = None,
+    ) -> list[tuple[R, float]]:
         """
         Compute weighted Reciprocal Rank Fusion.
 
@@ -102,16 +109,18 @@ class HybridSearcher:
             dense_weight: Weight for dense results
             sparse_weight: Weight for sparse results
             k: RRF constant
+            limit: Maximum number of winners to materialize
 
         Returns:
             List of (point, rrf_score) tuples sorted by score descending
         """
-        fused = reciprocal_rank_fusion(
+        fused = _fuse_ranked_lists(
             [dense_results, sparse_results],
             key=lambda point: cast(int | str, point.id),
-            weights=[dense_weight, sparse_weight],
+            weights=[max(0, dense_weight), max(0, sparse_weight)],
             k=k,
-            limit=len(dense_results) + len(sparse_results),
+            limit=limit,
+            prefer_best_rank=False,
         )
         return [(result.item, result.score) for result in fused]
 
@@ -146,11 +155,13 @@ class HybridSearcher:
         Returns:
             List of SearchResult ordered by relevance
         """
-        client = await self.storage._get_client()
-        prefetch_limit = max(prefetch_limit or settings.rrf_prefetch_limit, limit)
         dense_weight = dense_weight if dense_weight is not None else self.dense_weight
         sparse_weight = sparse_weight if sparse_weight is not None else self.sparse_weight
+        if limit <= 0 or (dense_weight <= 0 and sparse_weight <= 0):
+            return []
 
+        client = await self.storage._get_client()
+        prefetch_limit = max(prefetch_limit or settings.rrf_prefetch_limit, limit)
         query_filter = Filter(must=list(filter_conditions)) if filter_conditions else None
 
         if group_by is not None:
@@ -174,11 +185,13 @@ class HybridSearcher:
             using = "sparse" if sparse_weight > 0 else "dense"
             try:
                 async with asyncio.timeout(settings.search_timeout):
-                    response = await client.query_points(
+                    return await self._server_ranked(
+                        client,
                         collection,
                         query=qdrant_sparse if using == "sparse" else dense_query,
                         using=using,
                         limit=limit,
+                        prefetch_limit=prefetch_limit,
                         query_filter=query_filter,
                     )
             except TimeoutError as e:
@@ -186,16 +199,13 @@ class HybridSearcher:
                     f"{using.capitalize()}-only search timed out after "
                     f"{settings.search_timeout}s (collection={collection!r}, limit={limit})"
                 ) from e
-            return [
-                SearchResult(cast(int | str, point.id), _score(point), dict(point.payload or {}))
-                for point in _stable_ties(response.points, _score)
-            ]
 
         # If equal weights, use fast Qdrant built-in RRF fusion
         if dense_weight == sparse_weight:
             try:
                 async with asyncio.timeout(settings.search_timeout):
-                    points = await client.query_points(
+                    return await self._server_ranked(
+                        client,
                         collection,
                         prefetch=[
                             Prefetch(
@@ -214,6 +224,9 @@ class HybridSearcher:
                         # Qdrant counts ranks from 0, so k + 1 gives the formula above.
                         query=RrfQuery(rrf=Rrf(k=self.rrf_k + 1)),
                         limit=limit,
+                        prefetch_limit=prefetch_limit,
+                        query_filter=query_filter,
+                        weight=dense_weight,
                     )
             except TimeoutError as e:
                 raise TimeoutError(
@@ -221,18 +234,11 @@ class HybridSearcher:
                     f"(collection={collection!r}, limit={limit}, "
                     f"prefetch_limit={prefetch_limit})"
                 ) from e
-            weight = dense_weight or 1.0
-            return [
-                SearchResult(
-                    cast(int | str, point.id), _score(point) * weight, dict(point.payload or {})
-                )
-                for point in _stable_ties(points.points, _score)
-            ]
         else:
             # Run separate searches for weighted fusion
             try:
                 async with asyncio.timeout(settings.search_timeout):
-                    dense_response, sparse_response = await asyncio.gather(
+                    dense_response, sparse_response = await _gather_requests(
                         client.query_points(
                             collection,
                             query=dense_query,
@@ -256,7 +262,8 @@ class HybridSearcher:
                         dense_weight,
                         sparse_weight,
                         k=self.rrf_k,
-                    )[:limit]
+                        limit=limit,
+                    )
                     payloads = await self._payloads(
                         client, collection, [point.id for point, _ in scored_points], query_filter
                     )
@@ -271,6 +278,57 @@ class HybridSearcher:
                     f"(collection={collection!r}, limit={limit}, "
                     f"dense_weight={dense_weight}, sparse_weight={sparse_weight})"
                 ) from e
+
+    async def _server_ranked(
+        self,
+        client: AsyncQdrantClient,
+        collection: str,
+        *,
+        query: list[float] | QdrantSparseVector | RrfQuery,
+        limit: int,
+        prefetch_limit: int,
+        query_filter: Filter | None,
+        using: str | None = None,
+        prefetch: list[Prefetch] | None = None,
+        weight: float = 1.0,
+    ) -> list[SearchResult]:
+        """Look one result past the cutoff so untied searches still take one request."""
+
+        async def fetch(size: int, *, with_payload: bool) -> list[ScoredPoint]:
+            response = await client.query_points(
+                collection,
+                query=query,
+                using=using,
+                prefetch=prefetch,
+                query_filter=None if prefetch else query_filter,
+                limit=size,
+                with_payload=with_payload,
+            )
+            return response.points
+
+        # RRF can return the union of both prefetches, even when they are disjoint.
+        bound = prefetch_limit * (len(prefetch) if prefetch else 1)
+        points = await fetch(min(limit + 1, bound), with_payload=True)
+        probe = {point.id: point for point in points}
+        if limit < len(points) < bound and _score(points[limit - 1]) == _score(points[limit]):
+            # Re-rank the whole window: arbitrary tie order makes paging by offset unsafe.
+            points = await fetch(bound, with_payload=False)
+        winners = _stable_ties(points, _score)[:limit]
+        payloads = {}
+        missing = []
+        for point in winners:
+            prior = probe.get(point.id)
+            if prior is None or (prior is not point and prior.version != point.version):
+                missing.append(point.id)
+            else:
+                payloads[point.id] = prior.payload
+        if missing:
+            payloads.update(await self._payloads(client, collection, missing, query_filter))
+        return [
+            SearchResult(cast(int | str, p.id), _score(p) * weight, dict(payloads[p.id] or {}))
+            for p in winners
+            if p.id in payloads
+        ]
 
     @staticmethod
     async def _payloads(
@@ -341,20 +399,21 @@ class HybridSearcher:
 
         try:
             async with asyncio.timeout(settings.search_timeout):
-                responses = await asyncio.gather(*queries)
+                responses = await _gather_requests(*queries)
                 ranked_groups = [
                     _stable_ties(response.groups, lambda group: _score(group.hits[0]))
                     for response in responses
                 ]
-                fused = reciprocal_rank_fusion(
+                fused = _fuse_ranked_lists(
                     ranked_groups,
                     key=lambda group: cast(int | str, group.id),
                     weights=weights,
                     k=self.rrf_k,
                     limit=limit,
+                    prefer_best_rank=False,
                 )
                 winners = []
-                for result in fused[:limit]:
+                for result in fused:
                     branch = max(
                         result.ranks,
                         key=lambda index: (
@@ -363,9 +422,9 @@ class HybridSearcher:
                     )
                     group = ranked_groups[branch][result.ranks[branch] - 1]
                     winners.append((group.hits[0].id, result.score, group.id))
-                payloads = await self._payloads(
-                    client, collection, [point_id for point_id, _, _ in winners], query_filter
-                )
+                # One point can represent several groups on an array-valued field.
+                ids = list(dict.fromkeys(point_id for point_id, _, _ in winners))
+                payloads = await self._payloads(client, collection, ids, query_filter)
                 return [
                     SearchResult(cast(int | str, point_id), score, payloads[point_id])
                     for point_id, score, group_id in winners
@@ -408,35 +467,7 @@ class HybridSearcher:
         dense_weight = dense_weight if dense_weight is not None else self.dense_weight
         sparse_weight = sparse_weight if sparse_weight is not None else self.sparse_weight
 
-        # Build rank maps (1-indexed)
-        dense_ranks: dict[int | str, int] = {}
-        dense_payloads: dict[int | str, dict] = {}
-        for rank, result in enumerate(dense_results, start=1):
-            dense_ranks[result.id] = rank
-            dense_payloads[result.id] = result.payload
-
-        sparse_ranks: dict[int | str, int] = {}
-        sparse_payloads: dict[int | str, dict] = {}
-        for rank, result in enumerate(sparse_results, start=1):
-            sparse_ranks[result.id] = rank
-            sparse_payloads[result.id] = result.payload
-
-        # Combine all unique IDs
-        all_ids = set(dense_ranks.keys()) | set(sparse_ranks.keys())
-
-        # Compute RRF scores
-        fused: list[SearchResult] = []
-        for result_id in all_ids:
-            score = 0.0
-            if result_id in dense_ranks:
-                score += dense_weight / (self.rrf_k + dense_ranks[result_id])
-            if result_id in sparse_ranks:
-                score += sparse_weight / (self.rrf_k + sparse_ranks[result_id])
-
-            # Use payload from whichever search found it
-            payload = dense_payloads.get(result_id, sparse_payloads.get(result_id, {}))
-            fused.append(SearchResult(id=result_id, score=score, payload=payload))
-
-        # Sort by score descending, then by ID so that ties are stable
-        fused.sort(key=lambda x: (-x.score, str(x.id)))
-        return fused[:limit]
+        fused = self._weighted_rrf(
+            dense_results, sparse_results, dense_weight, sparse_weight, self.rrf_k, limit=limit
+        )
+        return [SearchResult(point.id, score, point.payload) for point, score in fused]

@@ -1,8 +1,11 @@
 """Tests for GlobalVocabulary (cross-codebase sparse vector search)."""
 
 import concurrent.futures
+import math
 import random
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -19,6 +22,164 @@ from vector_core.embeddings.tokenization import (
     levenshtein_similarity,
 )
 from vector_core.settings import settings
+
+
+def test_warm_reader_sees_another_process_replace_the_corpus(tmp_path):
+    path = tmp_path / "vocab.db"
+    with GlobalVocabulary(path, cache_ttl=3600) as reader:
+        reader.register_codebase("corpus", [{"alpha", "parser"}])
+        assert reader.vectorize_query("parsr").indices
+        assert reader.total_docs == 1
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from vector_core.embeddings.global_vocab import GlobalVocabulary\n"
+                "with GlobalVocabulary(Path(sys.argv[1])) as writer:\n"
+                "    writer.register_codebase_frequencies('corpus', {'beta': 1, 'anchor': 1}, 20)",
+                str(path),
+            ],
+            check=True,
+            timeout=120,
+        )
+
+        # A warm fuzzy cache must not drop new dimensions from a stored document.
+        doc = reader.vectorize_document("alpha beta")
+        assert set(reader.get_tokens_by_indices(doc.indices).values()) == {"alpha", "beta"}
+        assert reader.total_docs == reader.stats()["total_docs"] == 20
+        assert reader.vocab_size == 4
+        assert reader.vectorize_query("beta").values == pytest.approx([1 + math.log(21 / 2)])
+        assert reader.vectorize_query("parsr").indices == []
+        assert reader.vectorize_query("anchro").indices == reader.vectorize_query("anchor").indices
+
+
+def test_query_batches_and_document_count_share_one_snapshot(tmp_path):
+    path = tmp_path / "vocab.db"
+    tokens = {str(i) for i in range(1000, 1700)}
+    with GlobalVocabulary(path) as reader, GlobalVocabulary(path) as writer:
+        writer.register_codebase("corpus", [tokens])
+        reads = 0
+
+        def interleave(statement):
+            nonlocal reads
+            if "FROM vocabulary WHERE token IN" in statement:
+                reads += 1
+                if reads == 2:
+                    writer.register_codebase("corpus", [tokens] * 10)
+
+        conn = reader._get_conn()
+        conn.set_trace_callback(interleave)
+        query = reader.vectorize_query(" ".join(tokens))
+        conn.set_trace_callback(None)
+        assert reads == 2 and writer.total_docs == 10
+        # Every term occurs in every document, both before and after the commit.
+        assert query.values == [1.0] * len(tokens)
+        assert not conn.in_transaction
+
+
+def test_document_uses_length_from_its_token_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "vocab.db"
+    with GlobalVocabulary(path) as reader, GlobalVocabulary(path) as writer:
+        writer.register_codebase("corpus", [{"alpha"}])
+        expected = reader.vectorize_document("alpha beta")
+        lookup = reader._lookup
+
+        def interleave(conn, tokens):
+            found = lookup(conn, tokens)
+            writer.register_codebase("corpus", [{"alpha", "beta"}])
+            return found
+
+        monkeypatch.setattr(reader, "_lookup", interleave)
+        assert reader.vectorize_document("alpha beta") == expected
+        assert writer.average_length == 2
+
+
+def test_uncommitted_fuzzy_snapshot_is_never_published(tmp_path):
+    with GlobalVocabulary(tmp_path / "vocab.db", cache_ttl=3600) as vocab:
+        vocab.register_codebase("corpus", [{"parser"}])
+        assert vocab.vectorize_query("parsr").indices == [0]
+        cached = vocab._fuzzy_index_cache
+        conn = vocab._get_conn()
+        conn.execute("UPDATE vocabulary SET doc_freq = 0")
+        assert vocab.vectorize_query("parsr").indices == []
+        assert conn.in_transaction
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            assert pool.submit(vocab.vectorize_query, "parsr").result(timeout=5).indices == [0]
+        conn.rollback()
+        assert vocab.vectorize_query("parsr").indices == [0]
+        assert vocab._fuzzy_index_cache is cached
+
+
+def test_fuzzy_refresh_pins_maps_and_total_across_external_commit(tmp_path, monkeypatch):
+    path = tmp_path / "vocab.db"
+    with GlobalVocabulary(path, cache_ttl=3600) as reader, GlobalVocabulary(path) as writer:
+        writer.register_codebase("corpus", [{"parser"}])
+        total = global_vocab_module._total_documents
+
+        def interleave(conn):
+            writer.register_codebase_frequencies("corpus", {"parse": 1}, 9)
+            return total(conn)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(global_vocab_module, "_total_documents", interleave)
+            before = reader.vectorize_query("parsr")
+        assert before.indices == [0]
+        assert before.values == [5 / 6]
+        after = reader.vectorize_query("parsr")
+        assert after.indices == [1]
+        assert after.values == pytest.approx([(1 + math.log(5)) * 4 / 5])
+
+
+def test_private_memory_fuzzy_snapshot_observes_its_own_commits(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with GlobalVocabulary(Path(":memory:"), cache_ttl=3600) as vocab:
+        vocab.register_codebase("corpus", [{"parser"}])
+        assert vocab.vectorize_query("parsr").indices == [0]
+        conn = vocab._get_conn()
+        with conn:
+            conn.execute("UPDATE vocabulary SET doc_freq = 0")
+        assert vocab.vectorize_query("parsr").indices == []
+
+
+@pytest.mark.parametrize(
+    ("method", "query", "score"), [("_lookup", "parser", 1.0), ("_read_maps", "parsr", 5 / 6)]
+)
+def test_close_leaves_inflight_vectorization_its_connection(
+    tmp_path, monkeypatch, method, query, score
+):
+    vocab = GlobalVocabulary(tmp_path / "vocab.db")
+    vocab.register_codebase("corpus", [{"parser"}])
+    started, release = threading.Event(), threading.Event()
+    read = getattr(vocab, method)
+    connections = []
+
+    def blocked(conn, *args):
+        connections.append(conn)
+        if method == "_read_maps":
+            connections.append(vocab._cache_observer)
+        started.set()
+        assert release.wait(5)
+        return read(conn, *args)
+
+    monkeypatch.setattr(vocab, method, blocked)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        result = pool.submit(vocab.vectorize_query, query)
+        try:
+            assert started.wait(5)
+            vocab.close()
+        finally:
+            release.set()
+        assert result.result(timeout=5).values == [score]
+    assert not vocab._all_conns
+    for conn in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    with GlobalVocabulary(vocab.db_path) as writer:
+        writer.unregister_codebase("corpus")
+    with vocab:
+        assert vocab.vectorize_query("parsr").indices == []
 
 
 class TestGlobalVocabularyInit:
@@ -291,65 +452,34 @@ class TestCodebaseRegistration:
         reader.close()
         writer.close()
 
-    @pytest.mark.parametrize(
-        ("kind", "query_fragment"),
-        [
-            ("vocab", "SELECT token, idx FROM vocabulary"),
-            ("frequencies", "SELECT token, doc_freq FROM vocabulary"),
-            ("total", "SELECT SUM(doc_count) FROM codebase_doc_counts"),
-        ],
-    )
-    def test_invalidation_cannot_be_overwritten_by_inflight_read(
-        self, tmp_path, monkeypatch, kind, query_fragment
-    ):
+    @pytest.mark.parametrize("kind", ["vocab", "frequencies", "fuzzy"])
+    def test_invalidation_cannot_be_overwritten_by_inflight_read(self, tmp_path, monkeypatch, kind):
         """A read started before invalidation cannot publish after it."""
         db_path = tmp_path / f"{kind}.db"
         reader = GlobalVocabulary(db_path=db_path, cache_ttl=3600)
         writer = GlobalVocabulary(db_path=db_path, cache_ttl=3600)
         writer.register_codebase("initial", [{"alpha"}])
         reader.invalidate_cache()
-        real_conn = reader._get_conn()
+        read_maps = reader._read_maps
         fetched = threading.Event()
         release = threading.Event()
         invalidated = threading.Event()
-        blocked_once = False
 
-        class BlockingCursor:
-            def __init__(self, cursor):
-                self.cursor = cursor
-
-            def fetchall(self):
-                rows = self.cursor.fetchall()
+        def blocking_read(conn):
+            snapshot = read_maps(conn)
+            if not fetched.is_set():
                 fetched.set()
-                release.wait(timeout=2.0)
-                return rows
+                release.wait(timeout=5.0)
+            return snapshot
 
-            def fetchone(self):
-                row = self.cursor.fetchone()
-                fetched.set()
-                release.wait(timeout=2.0)
-                return row
-
-        class BlockingConnection:
-            def execute(self, sql, parameters=()):
-                nonlocal blocked_once
-                cursor = real_conn.execute(sql, parameters)
-                if query_fragment in sql and not blocked_once:
-                    blocked_once = True
-                    return BlockingCursor(cursor)
-                return cursor
-
-        def blocking_connection():
-            return BlockingConnection()
-
-        monkeypatch.setattr(reader, "_get_conn", blocking_connection)
+        monkeypatch.setattr(reader, "_read_maps", blocking_read)
 
         def read_value():
             if kind == "vocab":
                 return reader._get_vocab()
             if kind == "frequencies":
                 return reader._get_doc_freq()
-            return reader.total_docs
+            return reader.vectorize_query("alpah")
 
         read_thread = threading.Thread(target=read_value)
         read_thread.start()
@@ -369,12 +499,10 @@ class TestCodebaseRegistration:
         assert not read_thread.is_alive()
         assert not invalidate_thread.is_alive()
 
-        if kind == "vocab":
-            assert "beta" in reader._get_vocab()
-        elif kind == "frequencies":
-            assert reader._get_doc_freq()["beta"] == 1
-        else:
-            assert reader.total_docs == 2
+        vocab, frequencies, total = reader._snapshot()
+        assert "beta" in vocab
+        assert frequencies["beta"] == 1
+        assert total == 2
         reader.close()
         writer.close()
 
@@ -648,6 +776,73 @@ class TestCrossCodebaseConsistency:
 
 class TestIncrementalUpdate:
     """Tests for incremental vocabulary updates."""
+
+    def test_missing_count_does_not_discard_existing_lengths(self, tmp_path, caplog):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            vocab.register_codebase("old", [{"alpha", "beta"}])
+            conn = vocab._get_conn()
+            with conn:
+                conn.execute("DELETE FROM codebase_doc_counts")
+            vocab.update_codebase_incremental("old", [{"gamma"}], [], 1)
+            assert "historical count" in caplog.text
+            assert vocab.total_docs == 1  # The missing count cannot be inferred.
+            assert vocab.average_length == 3
+            vocab.rebuild_aggregate_doc_frequencies()
+            assert vocab.average_length == 3
+
+    @pytest.mark.parametrize("token", ["", 42])
+    def test_rejects_invalid_tokens_before_changing_frequencies(self, tmp_path, token):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            vocab.register_codebase("cb", [{"42"}])
+            with pytest.raises(ValueError, match="nonempty strings"):
+                vocab.update_codebase_incremental("cb", [{token}], [], 1)
+            with pytest.raises(ValueError, match="nonempty strings"):
+                vocab.update_codebase_incremental("cb", [], [{token}], -1)
+            assert vocab._get_doc_freq() == {"42": 1}
+            assert vocab.total_docs == 1
+
+    def test_writes_validate_frequencies_from_batched_lookups(self, tmp_path):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            tokens = {str(i) for i in range(1000, 1700)}
+            vocab.register_codebase("one", [tokens])
+            seen = []
+            conn = vocab._get_conn()
+            conn.set_trace_callback(seen.append)
+            vocab.register_codebase("two", [tokens])
+            vocab.update_codebase_incremental("one", [tokens], [], 1)
+            conn.set_trace_callback(None)
+            reads = [sql for sql in seen if "FROM vocabulary WHERE token" in sql]
+            assert len(reads) == 4  # Two batches for each write, no per-token reads.
+            assert vocab._get_doc_freq() == dict.fromkeys(tokens, 3)
+
+    @pytest.mark.parametrize("incremental", [False, True])
+    def test_writes_still_reject_aggregate_frequency_overflow(self, tmp_path, incremental):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            vocab.register_codebase("one", [{"shared"}])
+            conn = vocab._get_conn()
+            with conn:
+                conn.execute("UPDATE vocabulary SET doc_freq = ?", (2**63 - 1,))
+            with pytest.raises(OverflowError, match="document frequency"):
+                if incremental:
+                    vocab.update_codebase_incremental("two", [{"shared"}], [], 1)
+                else:
+                    vocab.register_codebase("two", [{"shared"}])
+            assert not conn.in_transaction
+            assert vocab.get_codebase_ids() == ["one"]
+            assert vocab._get_doc_freq()["shared"] == 2**63 - 1
+
+    def test_one_edit_does_not_scan_unrelated_contributions(self, tmp_path):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            vocab.register_codebase("one", [{str(i) for i in range(4096)}])
+            conn = vocab._get_conn()
+            # A scan just to clean up zero rows takes over 20,000 VM instructions.
+            conn.set_progress_handler(lambda: 1, 2000)
+            try:
+                vocab.update_codebase_incremental("one", [{"fresh"}], [{"42"}], 0)
+            finally:
+                conn.set_progress_handler(None, 0)
+            assert vocab._get_doc_freq()["42"] == 0
+            assert vocab.get_codebase_stats("one")["token_count"] == 4096
 
     def test_update_adds_tokens(self, tmp_path):
         """Incremental update adds new tokens."""
@@ -1362,12 +1557,26 @@ class TestContextManagerAndCleanup:
 
 
 class TestExceptionRollback:
-    """Tests for database transaction rollback on exceptions.
+    """Tests for database transaction rollback on exceptions."""
 
-    Note: These tests verify that rollback is attempted but cannot easily
-    test the actual rollback since sqlite connections are complex to mock.
-    The main goal is to ensure exceptions are re-raised properly.
-    """
+    def test_unregister_binding_error_releases_writer(self, tmp_path):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            with pytest.raises(UnicodeEncodeError):
+                vocab.unregister_codebase("\udc00")
+            assert not vocab._get_conn().in_transaction
+            vocab.register_codebase("valid", [{"word"}])
+
+    def test_rebuild_rolls_back_python_error(self, tmp_path, monkeypatch):
+        with GlobalVocabulary(tmp_path / "test.db") as vocab:
+            vocab.register_codebase("one", [{"token"}])
+            conn = vocab._get_conn()
+            with conn:
+                conn.execute("UPDATE vocabulary SET doc_freq = 42")
+            monkeypatch.setattr(vocab, "_fill_lengths", MagicMock(side_effect=RuntimeError))
+            with pytest.raises(RuntimeError):
+                vocab.rebuild_aggregate_doc_frequencies()
+            assert not conn.in_transaction
+            assert vocab._get_doc_freq()["token"] == 42
 
     def test_register_codebase_handles_exception(self, tmp_path):
         """register_codebase propagates exceptions (tests exception path)."""
@@ -1896,6 +2105,36 @@ class TestFuzzyCandidateIndexLifecycle:
     """The candidate index is built lazily per vocab/doc_freq snapshot, reused
     for that snapshot, and dropped with the other caches."""
 
+    def test_workers_share_each_fuzzy_snapshot(self, tmp_path, monkeypatch, index_builds):
+        path = tmp_path / "fz.db"
+        with GlobalVocabulary(path, cache_ttl=3600) as reader, GlobalVocabulary(path) as writer:
+            reader.register_codebase("cb", [{"parser", "parse"}])
+            assert reader.vectorize_query("parsr").indices
+            indices = reader._get_vocab()
+            scans = MagicMock(wraps=reader._read_maps)
+            monkeypatch.setattr(reader, "_read_maps", scans)
+            barrier = threading.Barrier(6, timeout=5)
+
+            def query():
+                barrier.wait()
+                return reader.vectorize_query("parsr").indices
+
+            def batch(match):
+                scans.reset_mock()
+                index_builds.clear()
+                results = [pool.submit(query) for _ in range(barrier.parties)]
+                expected = [indices[match]]
+                assert [f.result(timeout=5) for f in results] == [expected] * barrier.parties
+                return scans.call_count, len(index_builds)
+
+            with concurrent.futures.ThreadPoolExecutor(barrier.parties) as pool:
+                warm = batch("parser")
+                reader.update_codebase_incremental("cb", [], [{"parser"}], 0)
+                local = batch("parse")
+                writer.register_codebase("cb", [{"parser"}])
+                external = batch("parser")
+            assert (warm, local, external) == ((0, 0), (1, 1), (1, 1))
+
     def test_not_rebuilt_between_lookups_on_same_snapshot(self, tmp_path, index_builds):
         vocab = GlobalVocabulary(db_path=tmp_path / "fz.db", cache_ttl=3600)
         vocab.register_codebase("cb", [{"parse", "alpha"}])
@@ -1903,6 +2142,7 @@ class TestFuzzyCandidateIndexLifecycle:
         vocab.vectorize_query("alpha parse")
         vocab.vectorize_query("parsr", fuzzy=False)
         assert index_builds == []
+        assert vocab._cache_observer is None
 
         vocab.vectorize_query("parsr alpah betta", fuzzy_threshold=0.7)
         vocab.vectorize_query("parsr", fuzzy_threshold=0.7)

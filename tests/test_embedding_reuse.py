@@ -154,9 +154,12 @@ async def test_embed_all_caches_effective_input_and_scatters_duplicates(
     )
     second._embed_prepared_batch = AsyncMock(side_effect=AssertionError("cache miss"))
     progress: list[tuple[int, int]] = []
-    cached = await second.embed_all(
-        ["abcdef", "z", "abc-other"], progress_cb=lambda done, total: progress.append((done, total))
-    )
+    with patch.object(second, "_configured_identity", wraps=second._configured_identity) as build:
+        cached = await second.embed_all(
+            ["abcdef", "z", "abc-other"],
+            progress_cb=lambda done, total: progress.append((done, total)),
+        )
+    build.assert_called_once()  # The deployment fingerprint is common to every cache key.
     assert cached == [[97.0, 1.0], [122.0, 1.0], [97.0, 1.0]]
     assert progress == [(3, 3)]
     second._embed_prepared_batch.assert_not_awaited()
@@ -358,6 +361,24 @@ async def test_invalid_auto_dimension_response_does_not_poison_client() -> None:
     assert client.dim == 0
     assert await client.embed_batch(["valid"]) == [[1.0, 2.0, 3.0]]
     assert client.dim == 3
+
+
+@pytest.mark.parametrize("error", [ValueError, RecursionError])
+async def test_unreadable_response_never_replays_the_batch_or_resets_the_circuit(
+    error: type[Exception],
+) -> None:
+    response = MagicMock(is_success=True)
+    response.json.side_effect = error("unreadable JSON")
+    http = AsyncMock()
+    http.post.return_value = response
+    async with EmbeddingClient(dim=0) as client:
+        client._circuit_failure_count = 1
+        client._get_client = AsyncMock(return_value=http)
+        with pytest.raises(EmbeddingServiceError, match="invalid response"):
+            await client.embed_batch(["a", "b"])
+        http.post.assert_awaited_once()
+        assert client.dim == 0
+        assert client._circuit_failure_count == 1
 
 
 def test_cache_namespaces_do_not_split_backend_limiter_scope(tmp_path: Path) -> None:

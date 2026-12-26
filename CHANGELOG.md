@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.1] - 2026-12-26
+
+Embedding fingerprints, stored generations and cache keys are unchanged. No reindex is required.
+
+### Fixed
+
+- Migration and rollback check the vectors of every fragment before publication. Resuming repairs damaged groups and drops orphaned fragments without embedding completed sources again. Replacing a group by UUID no longer risks deleting its parent.
+- Publication records the pending switch before changing the alias. Cancellation waits for the outcome, and an ambiguous first switch can no longer lead readers back to stale data. Pruning keeps pinned generations and skips indexes with missing or conflicting active aliases.
+- An embedding request can no longer wait forever for its first slot or for a server that sends a slow trickle of data. Concurrent cached requests with the same retry budget share service failures as well as successes, and changing a returned vector cannot corrupt another result.
+- Query batches skip a busy cache writer instead of disabling the cache. Bulk lookups compute the embedding fingerprint once per batch of keys.
+- A vocabulary reader sees words added or retired by another process without waiting for cache expiry. Term frequencies and document counts come from one SQLite snapshot. Registration validates frequencies in batches, and small edits no longer scan unrelated contributions.
+- Hybrid search breaks ties within the candidate window before applying the limit. Grouped search fetches a shared winner only once. Disabled branches do no work. Failed or cancelled embedding, search and upsert batches wait for sibling requests to finish cleanup.
+- Concurrent Qdrant callers share health checks and reconnects. A late probe cannot replace a newer connection.
+- Concurrent profile edits preserve each other's changes. A broken active profile no longer prevents switching to a valid one, and nonfinite weights, timeouts and cache settings are rejected. Listing profiles and inspecting the cache no longer load network clients.
+
+### Testing
+
+- The test suite uses temporary storage and runs Qdrant integration tests only when `VECTOR_CORE_TEST_QDRANT_URL` names a disposable server.
+
 ## [2.0.0] - 2026-12-23
 
 Embedding fingerprints are unchanged, so no index is embedded again. Existing indexes keep working, but their keyword vectors gain the new tokens and weights only when their documents are indexed again, for example with `index_all(force=True)`. Processes still running 1.14 can share the vocabulary, caches and databases during the upgrade.

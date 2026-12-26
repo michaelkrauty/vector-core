@@ -295,6 +295,47 @@ async def test_wait_for_a_slot_ends_with_the_budget(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("role", ["query", "document"])
+async def test_first_slot_wait_is_bounded_without_blame_on_the_backend(
+    role: str, scripted_client: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, requests = scripted_client([], timeout=0.02)
+
+    @asynccontextmanager
+    async def acquire(*, interactive: bool) -> AsyncIterator[None]:
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(client._request_limiter, "acquire", acquire)
+    async with asyncio.timeout(1):
+        with pytest.raises(EmbeddingUnavailableError, match="slot"):
+            await client.embed_single("text", role=role, retry_timeout=0)
+    assert requests == []
+    assert client._circuit_failure_count == 0
+
+
+@pytest.mark.parametrize("role", ["query", "document"])
+async def test_attempt_timeout_bounds_the_whole_post_and_keeps_the_batch_intact(
+    role: str, scripted_client: Build, clock: Clock
+) -> None:
+    client, _ = scripted_client([], timeout=0.02)
+    bodies = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        await asyncio.Event().wait()
+        raise AssertionError("The attempt must be cancelled")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client._client = http
+        async with asyncio.timeout(1):
+            with pytest.raises(EmbeddingUnavailableError, match="timed out"):
+                await client.embed_batch(["a", "b"], role=role, retry_timeout=1.5)
+    assert len(bodies) == 2 and bodies[0] == bodies[1]
+    assert clock.waits == [1]
+    assert client._circuit_failure_count == 1
+
+
 async def test_attempt_under_way_may_outlast_the_budget(
     scripted_client: Build, clock: Clock
 ) -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from pathlib import Path
 
 from vector_core.utils import locking
@@ -15,9 +14,6 @@ def test_sync_waiter_cannot_overlap_new_arrival(monkeypatch, tmp_path: Path) -> 
     waiter_opened = threading.Event()
     allow_waiter = threading.Event()
     waiter_entered = threading.Event()
-    arrival_entered = threading.Event()
-    release_waiter = threading.Event()
-    release_arrival = threading.Event()
     real_open = locking.os.open
 
     def controlled_open(path: str, flags: int, *args: int) -> int:
@@ -29,41 +25,27 @@ def test_sync_waiter_cannot_overlap_new_arrival(monkeypatch, tmp_path: Path) -> 
 
     monkeypatch.setattr(locking.os, "open", controlled_open)
 
-    first = locking.file_lock(target, timeout=2.0)
-    first.__enter__()
-
     def wait_on_old_inode() -> None:
-        with locking.file_lock(target, timeout=2.0):
+        with locking.file_lock(target, timeout=10.0):
             waiter_entered.set()
-            release_waiter.wait()
-
-    def new_arrival() -> None:
-        with locking.file_lock(target, timeout=2.0):
-            arrival_entered.set()
-            release_arrival.wait()
 
     waiter = threading.Thread(target=wait_on_old_inode, name="inode-waiter")
-    arrival = threading.Thread(target=new_arrival, name="inode-arrival")
-    waiter.start()
-    assert waiter_opened.wait(1.0)
-
-    first.__exit__(None, None, None)
-    arrival.start()
-    assert arrival_entered.wait(1.0)
-
     try:
-        allow_waiter.set()
-        time.sleep(0.15)
-        assert not waiter_entered.is_set()
+        with locking.file_lock(target):
+            waiter.start()
+            assert waiter_opened.wait(10)
+        with locking.file_lock(target):
+            allow_waiter.set()
+            assert not waiter_entered.wait(0.15)
     finally:
-        release_arrival.set()
-        assert waiter_entered.wait(1.0)
-        release_waiter.set()
-        arrival.join(timeout=1.0)
-        waiter.join(timeout=1.0)
+        # An assertion during setup must not leave a blocked open in the
+        # process. Every subsequent fork waits for all such opens to finish.
+        allow_waiter.set()
+        if waiter.ident is not None:
+            waiter.join(timeout=10)
 
-    assert not arrival.is_alive()
     assert not waiter.is_alive()
+    assert waiter_entered.is_set()
     assert target.with_suffix(".lock").exists()
 
 
@@ -72,9 +54,6 @@ async def test_async_waiter_cannot_overlap_new_arrival(monkeypatch, tmp_path: Pa
     waiter_opened = threading.Event()
     allow_waiter = threading.Event()
     waiter_entered = asyncio.Event()
-    arrival_entered = asyncio.Event()
-    release_waiter = asyncio.Event()
-    release_arrival = asyncio.Event()
     open_count = 0
     count_lock = threading.Lock()
     real_open = locking.os.open
@@ -92,34 +71,23 @@ async def test_async_waiter_cannot_overlap_new_arrival(monkeypatch, tmp_path: Pa
 
     monkeypatch.setattr(locking.os, "open", controlled_open)
 
-    first = locking.async_file_lock("resource", timeout=2.0, lock_dir=lock_dir)
-    await first.__aenter__()
-
     async def wait_on_old_inode() -> None:
-        async with locking.async_file_lock("resource", timeout=2.0, lock_dir=lock_dir):
+        async with locking.async_file_lock("resource", timeout=10.0, lock_dir=lock_dir):
             waiter_entered.set()
-            await release_waiter.wait()
 
-    async def new_arrival() -> None:
-        async with locking.async_file_lock("resource", timeout=2.0, lock_dir=lock_dir):
-            arrival_entered.set()
-            await release_arrival.wait()
-
-    waiter = asyncio.create_task(wait_on_old_inode())
-    assert await asyncio.to_thread(waiter_opened.wait, 1.0)
-
-    await first.__aexit__(None, None, None)
-    arrival = asyncio.create_task(new_arrival())
-    await asyncio.wait_for(arrival_entered.wait(), timeout=1.0)
-
+    waiter = None
     try:
-        allow_waiter.set()
-        await asyncio.sleep(0.15)
-        assert not waiter_entered.is_set()
+        async with locking.async_file_lock("resource", lock_dir=lock_dir):
+            waiter = asyncio.create_task(wait_on_old_inode())
+            assert await asyncio.to_thread(waiter_opened.wait, 10)
+        async with locking.async_file_lock("resource", lock_dir=lock_dir):
+            allow_waiter.set()
+            await asyncio.sleep(0.15)
+            assert not waiter_entered.is_set()
     finally:
-        release_arrival.set()
-        await asyncio.wait_for(waiter_entered.wait(), timeout=1.0)
-        release_waiter.set()
-        await asyncio.gather(arrival, waiter)
+        allow_waiter.set()
+        if waiter is not None:
+            await waiter
 
+    assert waiter_entered.is_set()
     assert (lock_dir / "resource.lock").exists()

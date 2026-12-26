@@ -182,7 +182,7 @@ def test_cli_forwards_batch_points(batch: int | None, monkeypatch: pytest.Monkey
         ),
     )
     run = AsyncMock(return_value=SimpleNamespace(state="built"))
-    monkeypatch.setattr(cli_commands, "run_embedding_migration", run)
+    monkeypatch.setattr(cli_commands.backend, "run_embedding_migration", run)
     monkeypatch.setattr(cli_commands, "_emit_result", lambda *args: None)
     args = ["migrate", "corpus", "--quiet"]
     if batch is not None:

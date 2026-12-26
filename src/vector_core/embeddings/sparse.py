@@ -35,8 +35,13 @@ def bm25_weight(count: int, length: int, average_length: float, k1: float, b: fl
     every document counts as average.
     """
     relative_length = length / average_length if average_length > 0 else 1.0
-    # In this order, not even the largest k1 can make it infinite.
-    return count * ((k1 + 1) / (count + k1 * (1 - b + b * relative_length)))
+    normalization = 1 - b + b * relative_length
+    denominator = count + k1 * normalization
+    if math.isinf(denominator):
+        # A very large finite k1 can overflow for a longer than average
+        # document. Divide both sides of the fraction by k1 in that case.
+        return count * ((1 + 1 / k1) / (count / k1 + normalization))
+    return count * ((k1 + 1) / denominator)
 
 
 class SparseVectorizer:
@@ -73,6 +78,7 @@ class SparseVectorizer:
         self._idf: dict[str, float] = {}
         self._doc_freq: Counter[str] = Counter()
         self._doc_count = 0
+        self._fuzzy_index: FuzzyCandidateIndex | None = None
 
         # Vocab consistency tracking
         self._vocab_version = 1
@@ -110,6 +116,7 @@ class SparseVectorizer:
         self._vocab = {}
         self._idf = {}
         self._doc_freq = doc_freq
+        self._fuzzy_index = None
 
         for idx, (token, freq) in enumerate(doc_freq.most_common()):
             self._vocab[token] = idx
@@ -171,6 +178,8 @@ class SparseVectorizer:
 
         # Track cumulative vocab growth
         self._tokens_added_since_full += len(new_tokens)
+        if new_tokens:
+            self._fuzzy_index = None
 
         return len(new_tokens)
 
@@ -270,9 +279,10 @@ class SparseVectorizer:
         vocab = self._vocab
         weights = {vocab[token]: self._idf.get(token, 1.0) for token in tokens if token in vocab}
         if fuzzy and (misspelt := correctable_tokens(query, tokens, vocab)):
-            candidates = FuzzyCandidateIndex(vocab)
+            if self._fuzzy_index is None:
+                self._fuzzy_index = FuzzyCandidateIndex(vocab)
             for token in misspelt:
-                match, similarity = self._find_fuzzy_match(token, fuzzy_threshold, candidates)
+                match, similarity = self._fuzzy_index.best_match(token, fuzzy_threshold)
                 if match:
                     idx = vocab[match]
                     # Discount weight by similarity; an exact match keeps its full weight
@@ -283,8 +293,8 @@ class SparseVectorizer:
     def save_vocab(self) -> dict:
         """Export vocabulary for persistence."""
         return {
-            "vocab": self._vocab,
-            "idf": self._idf,
+            "vocab": self._vocab.copy(),
+            "idf": self._idf.copy(),
             "doc_count": self._doc_count,
             "doc_freq": dict(self._doc_freq),
             "vocab_version": self._vocab_version,
@@ -294,8 +304,9 @@ class SparseVectorizer:
 
     def load_vocab(self, data: dict) -> None:
         """Load vocabulary from persistence."""
-        self._vocab = data["vocab"]
-        self._idf = data["idf"]
+        self._vocab = dict(data["vocab"])
+        self._idf = dict(data["idf"])
+        self._fuzzy_index = None
         self._doc_count = data["doc_count"]
         self._doc_freq = Counter(data.get("doc_freq", {}))
         self._vocab_version = data.get("vocab_version", 1)

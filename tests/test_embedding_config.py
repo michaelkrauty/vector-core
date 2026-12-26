@@ -1,7 +1,10 @@
 """Embedding profile file, selection, and settings integration."""
 
+import fcntl
 import os
+import threading
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 
@@ -235,7 +238,7 @@ def test_selection_round_trip(config: Path) -> None:
     set_active_profile("large", service_name="docs")
     assert config.read_text() == CONFIG
     assert config.stat().st_mode & 0o777 == 0o640
-    assert list(config.parent.iterdir()) == [config]
+    assert set(config.parent.iterdir()) == {config, config.with_suffix(".toml.lock")}
     with pytest.raises(ValueError, match="available profiles"):
         set_active_profile("missing")
     assert config.read_text() == CONFIG
@@ -275,6 +278,56 @@ def test_selection_writes_through_a_symlink(config: Path, tmp_path: Path) -> Non
     set_active_profile("large", path=link)
     assert link.is_symlink()
     assert 'active = "large"' in config.read_text()
+
+
+@pytest.mark.parametrize("broken", ["unknown = 1", "query_retry_timeout_seconds = nan"])
+def test_selection_can_repair_a_broken_active_profile(
+    config: Path, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    config.write_text(CONFIG.replace("dim = 384", broken))
+    monkeypatch.setenv("VECTOR_FILE_LOCK_TIMEOUT", "invalid")
+    set_active_profile("large")
+    assert tomllib.loads(config.read_text())["active"] == "large"
+    assert broken in config.read_text()
+    with pytest.raises(ValueError, match="service name"):
+        set_active_profile("large", service_name="")
+
+
+def test_service_selections_cannot_overwrite_each_other(
+    config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config.write_text("[profiles.small]\n[profiles.large]\n")
+    link = config.with_name("other.toml")
+    link.symlink_to(config)
+    replacing = threading.Event()
+    contended = threading.Event()
+    replace = os.replace
+    flock = fcntl.flock
+
+    def observe_contention(fd: int, operation: int) -> None:
+        try:
+            flock(fd, operation)
+        except BlockingIOError:
+            contended.set()
+            raise
+
+    def pause_first(temporary: str, destination: Path) -> None:
+        if not replacing.is_set():
+            replacing.set()
+            assert contended.wait(10)
+        replace(temporary, destination)
+
+    def update_other_service() -> None:
+        assert replacing.wait(10)
+        set_active_profile("large", service_name="other", path=link)
+
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    monkeypatch.setattr(os, "replace", pause_first)
+    with ThreadPoolExecutor(2) as pool:
+        second = pool.submit(update_other_service)
+        set_active_profile("small", service_name="first", path=config)
+        second.result()
+    assert tomllib.loads(config.read_text())["servers"] == {"first": "small", "other": "large"}
 
 
 def test_selection_rejects_invalid_profile_values_without_writing(config: Path) -> None:

@@ -1,9 +1,9 @@
 """Fixtures for integration tests."""
 
 import hashlib
+import os
 from uuid import uuid4
 
-import httpx
 import pytest
 
 from vector_core.embeddings.sparse import SparseVector
@@ -18,21 +18,10 @@ def generate_uuid_point_id(key: str) -> str:
     return f"{hash_val[:8]}-{hash_val[8:12]}-{hash_val[12:16]}-{hash_val[16:20]}-{hash_val[20:32]}"
 
 
-# Check if Qdrant is available
-def qdrant_available() -> bool:
-    """Check if Qdrant is running."""
-    try:
-        response = httpx.get("http://localhost:6333/collections", timeout=2.0)
-        return response.status_code == 200
-    except Exception:
-        return False
-
-
-# Skip if Qdrant not available
-requires_qdrant = pytest.mark.skipif(
-    not qdrant_available(),
-    reason="Qdrant not available at localhost:6333"
-)
+# Never probe a developer's database during collection. If a test server was
+# explicitly requested, let an unreachable server fail the run, not skip it.
+_test_url = os.environ.get("VECTOR_CORE_TEST_QDRANT_URL")
+requires_qdrant = pytest.mark.skipif(not _test_url, reason="Set VECTOR_CORE_TEST_QDRANT_URL")
 
 
 @pytest.fixture
@@ -44,12 +33,16 @@ def test_collection_name():
 @pytest.fixture
 async def qdrant_storage():
     """Create QdrantStorage instance for testing."""
+    if not _test_url:
+        pytest.skip("Set VECTOR_CORE_TEST_QDRANT_URL to a disposable test server")
     storage = QdrantStorage(
-        url="http://localhost:6333",
+        url=_test_url,
         embedding_dim=128,  # Small dimension for fast tests
     )
-    yield storage
-    await storage.close()
+    try:
+        yield storage
+    finally:
+        await storage.close()
 
 
 @pytest.fixture

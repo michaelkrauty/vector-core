@@ -26,7 +26,8 @@ def test_bm25_hand_values(  # noqa: PLR0917
 
 @pytest.mark.parametrize("length", [1, 1000])
 def test_largest_k1_gives_finite_weights(length: int) -> None:
-    assert math.isfinite(bm25_weight(5, length, 2, sys.float_info.max, 0.75))
+    weight = bm25_weight(5, length, 2, sys.float_info.max, 0.75)
+    assert weight == pytest.approx(5 / (0.25 + 0.75 * length / 2))
 
 
 def test_document_and_query_weights(tmp_path: Path) -> None:
@@ -139,6 +140,20 @@ def test_old_database_opens_with_its_token_ids_and_exact_lengths(old_database: P
         vocab.close()
 
 
+def test_missing_length_is_not_counted_as_zero(old_database: Path) -> None:
+    vocab = GlobalVocabulary(old_database)
+    with vocab:
+        vocab.register_codebase("new", [{"gamma"}])
+        conn = vocab._get_conn()
+        with conn:
+            conn.execute(
+                "UPDATE codebase_doc_counts SET total_length = NULL WHERE codebase_id = 'old'"
+            )
+        assert vocab.average_length == 1
+        vocab.update_codebase_incremental("old", [{"gamma"}], [], 1)
+        assert vocab.average_length == pytest.approx(5 / 4)
+
+
 @pytest.mark.parametrize(
     "count",
     [
@@ -184,7 +199,9 @@ def test_known_vectorization_uses_indexed_lookup(tmp_path: Path) -> None:
         assert selects and all("where" in q for q in selects)
         queries.clear()
         vocab.vectorize_query("alhpa")
-        assert any("from vocabulary" in q.lower() and "where" not in q.lower() for q in queries)
+        vocab.vectorize_query("alhpa")
+        scans = [q for q in queries if "from vocabulary" in q.lower() and "where" not in q.lower()]
+        assert len(scans) == 1  # One pass for both maps, reused by the next query.
     finally:
         vocab.close()
 
