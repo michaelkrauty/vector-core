@@ -11,7 +11,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
@@ -20,7 +20,6 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, NoReturn, TypeVar
 from urllib.parse import unquote, urlsplit
-from weakref import WeakValueDictionary
 
 import httpx
 
@@ -43,6 +42,7 @@ from vector_core.errors import (
     redact_url,
 )
 from vector_core.settings import VectorCoreSettings, VectorCoreSettingsMixin, settings
+from vector_core.utils.async_helpers import _gather_requests
 
 __all__ = [
     "CircuitBreakerOpenError",
@@ -205,6 +205,26 @@ class EmbeddingModalityError(EmbeddingServiceError):
     """The configured model or input encoding cannot embed an input's modality."""
 
 
+_REQUEST_ERRORS = (
+    EmbeddingServiceError,
+    EmbeddingInputRejectedError,
+    EmbeddingRequestTooLargeError,
+)
+
+
+def _copy_request_error(error: Exception) -> Exception:
+    """Keep the request failure and its cause, but not another caller's traceback."""
+    # The message in .args is not enough to call every request error's constructor.
+    copy = Exception.__new__(type(error), *error.args)
+    copy.__dict__.update(error.__dict__)
+    if hasattr(error, "__notes__"):
+        copy.__notes__ = error.__notes__.copy()
+    copy.__cause__ = error.__cause__
+    copy.__context__ = error.__context__
+    copy.__suppress_context__ = error.__suppress_context__
+    return copy
+
+
 async def _gather_or_cancel(coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
     """gather(), but a failure or cancellation also stops the requests still under way.
 
@@ -213,15 +233,13 @@ async def _gather_or_cancel(coros: Iterable[Coroutine[Any, Any, T]]) -> list[T]:
     """
     tasks = [asyncio.create_task(coro) for coro in coros]
     try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException as error:
-        for task in tasks:
-            task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        outages = [result for result in results if isinstance(result, CircuitBreakerOpenError)]
-        if not outages or not isinstance(error, (EmbeddingServiceError, ValueError)):
+        return await _gather_requests(*tasks)
+    except (EmbeddingServiceError, ValueError):
+        failures = (task.exception() for task in tasks if not task.cancelled())
+        outage = next((e for e in failures if isinstance(e, CircuitBreakerOpenError)), None)
+        if outage is None:
             raise
-    raise outages[0]
+    raise outage
 
 
 def _sanitize_text(text: str) -> str:
@@ -572,12 +590,10 @@ class EmbeddingClient:
         # Query embedding cache (LRU, in-memory)
         self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
         self._cache_max_size = 100
-        # One lock per query being embedded, so different queries do not wait for each other
-        self._query_locks: WeakValueDictionary[tuple[str, str | None, str], asyncio.Lock] = (
-            WeakValueDictionary()
-        )
-        # Semaphore for concurrent batch limiting (created per-call to avoid event loop issues)
-        # Note: Not cached because async primitives are bound to the event loop they're created in
+        self._query_flights: dict[
+            tuple[EmbeddingRole, str | None, str, float],
+            asyncio.Future[list[float] | Exception | None],
+        ] = {}
 
         # Circuit breaker state (protects against repeated calls to unavailable service)
         self._circuit_failure_count = 0
@@ -889,26 +905,44 @@ class EmbeddingClient:
             raise EmbeddingUnavailableError(self._shown_url, 0.0, message) from error
         raise EmbeddingServiceError(message) from error
 
+    def _retry_budget(self, interactive: bool, override: float | None) -> float:
+        if override is not None:
+            return override
+        return self.query_retry_timeout if interactive else self.document_retry_timeout
+
+    async def _post_attempt(
+        self, client: httpx.AsyncClient, payload: dict[str, Any]
+    ) -> httpx.Response:
+        # HTTPX limits individual network operations, not the whole response.
+        limit = asyncio.timeout(self.timeout)
+        try:
+            async with limit:
+                return await client.post(f"{self.base_url}/v1/embeddings", json=payload)
+        except TimeoutError as error:
+            if not limit.expired():
+                raise
+            raise httpx.TimeoutException("Embedding request deadline expired") from error
+
     async def _send(self, payload: dict[str, Any], operation_name: str) -> httpx.Response:
         """POST a request body, retrying while the service is unavailable and the budget lasts.
 
-        No retry starts, or waits for its turn, after the budget has passed; one
-        under way may still use the request timeout. Document requests also wait
+        The first slot wait gets the request timeout even without retries. No retry
+        starts, or waits for its turn, after the budget has passed; an attempt
+        under way gets its own request timeout. Document requests also wait
         for an open circuit, since indexing should outlast an outage in which
         queries of the same client gave up. A query never does.
         """
         interactive = _query_priority.get()
-        budget = _retry_timeout_override.get()
-        if budget is None:
-            budget = self.query_retry_timeout if interactive else self.document_retry_timeout
+        budget = self._retry_budget(interactive, _retry_timeout_override.get())
         deadline = time.monotonic() + budget
         delay = _INITIAL_RETRY_DELAY
         failure: Exception | None = None
         while True:
+            limit = None
             try:
                 self._check_circuit()
                 client = await self._get_client()
-                rest = None if failure is None else deadline - time.monotonic()
+                rest = self.timeout if failure is None else deadline - time.monotonic()
                 async with (
                     asyncio.timeout(rest) as limit,
                     self._request_limiter.acquire(interactive=interactive),
@@ -917,7 +951,7 @@ class EmbeddingClient:
                     if failure is not None and time.monotonic() > deadline:
                         break
                     self._check_circuit()  # Others may have found the service down meanwhile.
-                    response = await client.post(f"{self.base_url}/v1/embeddings", json=payload)
+                    response = await self._post_attempt(client, payload)
                 if response.is_success:
                     return response
                 transient = response.status_code in {429, 502, 503, 504}
@@ -927,9 +961,13 @@ class EmbeddingClient:
                     request=response.request,
                     response=response,
                 )
-            except TimeoutError:
-                if failure is None or not limit.expired():
+            except TimeoutError as error:
+                if limit is None or not limit.expired():
                     raise
+                if failure is None:
+                    raise EmbeddingUnavailableError(
+                        self._shown_url, 0.0, "Timed out waiting for an embedding request slot"
+                    ) from error
                 break
             except CircuitBreakerOpenError as error:
                 if interactive:
@@ -998,15 +1036,15 @@ class EmbeddingClient:
                 f"{type(e).__name__}: {self._redact(str(e))}",
             ) from e
 
-        # Success - reset circuit breaker
-        self._record_success()
         try:
             data = resp.json()
-            return self._validate_response_embeddings(data, count)
-        except (KeyError, OverflowError, TypeError, ValueError) as error:
+            vectors = self._validate_response_embeddings(data, count)
+        except (KeyError, OverflowError, RecursionError, TypeError, ValueError) as error:
             raise EmbeddingServiceError(
                 f"Embedding service returned an invalid response: {error}"
             ) from error
+        self._record_success()
+        return vectors
 
     async def _embed_prepared_batch(self, texts: list[str | list[int]]) -> list[list[float]]:
         """Send already formatted inputs; retries and fallback must not format again."""
@@ -1017,11 +1055,7 @@ class EmbeddingClient:
             return await self._post_embeddings(
                 payload, len(texts), f"embed_batch({len(texts)} texts)"
             )
-        except (
-            EmbeddingServiceError,
-            EmbeddingInputRejectedError,
-            EmbeddingRequestTooLargeError,
-        ):
+        except _REQUEST_ERRORS:
             raise
         except Exception as batch_error:
             # If batch fails, try one at a time to identify the problematic text
@@ -1031,11 +1065,7 @@ class EmbeddingClient:
                     try:
                         single_result = await self._embed_prepared_batch([text])
                         results.extend(single_result)
-                    except (
-                        EmbeddingServiceError,
-                        EmbeddingInputRejectedError,
-                        EmbeddingRequestTooLargeError,
-                    ):
+                    except _REQUEST_ERRORS:
                         raise  # Preserve input rejection even in diagnostic batch fallback.
                     except Exception as e:
                         # Log and raise - don't silently use zero vectors
@@ -1546,7 +1576,8 @@ class EmbeddingClient:
 
         Vectors are kept in memory and, when a cache namespace is configured, in
         the persistent cache, whose keys are hashes: it never stores the text.
-        Concurrent calls for one text share a single request.
+        Concurrent calls for one text and retry budget share a request and its
+        failure, if any. A cancelled caller never cancels another caller.
 
         Args:
             text: Text to embed
@@ -1557,43 +1588,58 @@ class EmbeddingClient:
         """
         _check_retry_timeout(retry_timeout)
         self._check_identity()
-        # Use SHA256 for better collision resistance (full 64 chars for consistency
-        # with EmbeddingCache which uses vector_core.utils.hashing.hash_content)
         effective = self._prepare_texts([text], role=role)[0]
-        cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
-
-        # Lock-free check first (common case - cache hit)
-        if (cached := self._cached_query(cache_key)) is not None:
-            return cached
-
-        # Lock for cache miss to prevent duplicate API calls
-        lock = self._query_locks.setdefault((role, instruction, effective), asyncio.Lock())
-        async with lock:
-            # Double-check after acquiring lock
+        # The dimension can change while a request is in flight. The retry
+        # budget, in contrast, matters only until the vector is cached.
+        key = (role, instruction, effective, self._retry_budget(role == "query", retry_timeout))
+        while True:
             cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
             if (cached := self._cached_query(cache_key)) is not None:
-                return cached
+                return cached.copy()
+            pending = self._query_flights.get(key)
+            if pending is None:
+                break
+            shared = await asyncio.shield(pending)
+            if isinstance(shared, Exception):
+                raise _copy_request_error(shared)
+            if shared is not None:
+                return shared.copy()
+            # The leader was cancelled or failed before it got a service result.
 
-            def disk_key() -> str:
-                return self._persistent_cache_key(effective, role=role, instruction=instruction)
-
+        pending = asyncio.get_running_loop().create_future()
+        self._query_flights[key] = pending
+        outcome: list[float] | Exception | None = None
+        try:
             result = None
+            disk_key = None
             cache = await self._get_embedding_cache()
             if cache is not None and self.dim > 0:
-                result = (await self._read_vectors(cache, [disk_key()]) or {}).get(disk_key())
+                disk_key = self._persistent_cache_key(effective, role=role, instruction=instruction)
+                result = (await self._read_vectors(cache, [disk_key]) or {}).get(disk_key)
             if result is None:
                 result = await self.embed_single(
                     text, role=role, **given(instruction=instruction, retry_timeout=retry_timeout)
                 )
                 if cache is not None and self.dim > 0:
-                    await self._store_vectors(cache, {disk_key(): result}, wait=False)
+                    disk_key = disk_key or self._persistent_cache_key(
+                        effective, role=role, instruction=instruction
+                    )
+                    await self._store_vectors(cache, {disk_key: result}, wait=False)
             # Auto-detection may have resolved the dimension during this request.
             cache_key = self._memory_cache_key(effective, role=role, instruction=instruction)
-
-            if len(self._query_cache) >= self._cache_max_size:
-                self._query_cache.popitem(last=False)
             self._query_cache[cache_key] = result
-            return result
+            self._query_cache.move_to_end(cache_key)
+            if len(self._query_cache) > self._cache_max_size:
+                self._query_cache.popitem(last=False)
+            outcome = result
+            return result.copy()
+        except _REQUEST_ERRORS as error:
+            # Snapshot before the leader can add notes or other caller-specific state.
+            outcome = _copy_request_error(error)
+            raise
+        finally:
+            del self._query_flights[key]
+            pending.set_result(outcome)
 
     def _memory_cache_key(
         self, text: str, *, role: EmbeddingRole, instruction: str | None = None
@@ -1679,11 +1725,14 @@ class EmbeddingClient:
         # Keys need the dimension, which the first response resolves.
         unique_texts = list(dict.fromkeys(effective_texts))
         text_counts = Counter(effective_texts)
+        write_lock = asyncio.Lock()
 
         async def store(start: int, vectors: list[list[float]]) -> None:
             texts = unique_texts[start : start + len(vectors)]
-            keys = [self._persistent_cache_key(text, role=role) for text in texts]
-            await self._store_vectors(cache, dict(zip(keys, vectors, strict=True)))
+            keys = self._persistent_cache_keys(texts, role=role)
+            await self._store_vectors(
+                cache, dict(zip(keys, vectors, strict=True)), wait=role != "query", lock=write_lock
+            )
 
         unique_embeddings = await self._embed_all_uncached(
             unique_texts,
@@ -1763,21 +1812,26 @@ class EmbeddingClient:
             return None
 
     async def _store_vectors(
-        self, cache: EmbeddingCache, entries: dict[str, list[float]], *, wait: bool = True
+        self,
+        cache: EmbeddingCache,
+        entries: dict[str, list[float]],
+        *,
+        wait: bool = True,
+        lock: asyncio.Lock | None = None,
     ) -> None:
         """Persist the vectors of a finished request, so a later failure cannot lose them."""
-        if self._persistent_cache_failed:
-            return
-
         async def write() -> None:
             try:
-                await asyncio.to_thread(
-                    cache.set_many,
-                    entries,
-                    expected_dim=self.dim,
-                    namespace=self.cache_namespace,
-                    wait=wait,
-                )
+                # Serialize nonblocking writes only among siblings of one call.
+                async with nullcontext() if wait or lock is None else lock:
+                    if not self._persistent_cache_failed:
+                        await asyncio.to_thread(
+                            cache.set_many,
+                            entries,
+                            expected_dim=self.dim,
+                            namespace=self.cache_namespace,
+                            wait=wait,
+                        )
             except Exception:
                 self._drop_persistent_cache(cache, "write")
 
@@ -1804,31 +1858,45 @@ class EmbeddingClient:
         role: EmbeddingRole = "document",
         instruction: str | None = None,
     ) -> str:
-        """Key the exact input sent to an explicit deployment, wherever it is served.
+        return self._persistent_cache_keys([effective_text], role=role, instruction=instruction)[0]
+
+    def _persistent_cache_keys(
+        self,
+        texts: list[str],
+        *,
+        role: EmbeddingRole,
+        instruction: str | None = None,
+    ) -> list[str]:
+        """Key exact inputs to a deployment, computing its fingerprint only once.
 
         Query formatting and the tokenizer version count only through that input.
         """
         assert self.cache_namespace is not None
-        payload = effective_text
-        if self.input_encoding == "token_ids":
-            assert self._tokenizer is not None
-            ids = self._tokenizer.encode(
-                effective_text, add_special_tokens=self.tokenizer_add_special_tokens
-            ).ids
-            payload = json.dumps(ids)
         profile = self._configured_identity().document_fingerprint
         if instruction is None:
             instruction = self._request_instruction(role)
         if instruction is not None:
             profile += f"\0{instruction}"
-        return EmbeddingCache.make_key(
-            payload,
-            namespace=self.cache_namespace,
-            model=self.model,
-            dim=self.dim,
-            role=role,
-            profile=profile,
-        )
+        keys = []
+        for text in texts:
+            payload = text
+            if self.input_encoding == "token_ids":
+                assert self._tokenizer is not None
+                ids = self._tokenizer.encode(
+                    text, add_special_tokens=self.tokenizer_add_special_tokens
+                ).ids
+                payload = json.dumps(ids)
+            keys.append(
+                EmbeddingCache.make_key(
+                    payload,
+                    namespace=self.cache_namespace,
+                    model=self.model,
+                    dim=self.dim,
+                    role=role,
+                    profile=profile,
+                )
+            )
+        return keys
 
     async def _embed_all_cached(
         self,
@@ -1840,7 +1908,7 @@ class EmbeddingClient:
     ) -> list[list[float]]:
         """Resolve cache hits and scatter each unique miss back to every input position."""
         assert self.cache_namespace is not None
-        keys = [self._persistent_cache_key(text, role=role) for text in effective_texts]
+        keys = self._persistent_cache_keys(effective_texts, role=role)
         unique_keys = list(dict.fromkeys(keys))
         cached = await self._read_vectors(cache, unique_keys)
         if cached is None:
@@ -1855,10 +1923,16 @@ class EmbeddingClient:
         if missing_keys:
             if progress_cb and cached_count:
                 progress_cb(cached_count, len(keys))
+            write_lock = asyncio.Lock()
 
             async def store(start: int, vectors: list[list[float]]) -> None:
                 batch = missing_keys[start : start + len(vectors)]
-                await self._store_vectors(cache, dict(zip(batch, vectors, strict=True)))
+                await self._store_vectors(
+                    cache,
+                    dict(zip(batch, vectors, strict=True)),
+                    wait=role != "query",
+                    lock=write_lock,
+                )
 
             missing_vectors = await self._embed_all_uncached(
                 [key_to_text[key] for key in missing_keys],
@@ -2091,10 +2165,13 @@ class EmbeddingClient:
         # Keys need the dimension, which the first response may resolve.
         if cache is not None and self.dim > 0:
             cached = await self._read_vectors(cache, list(dict.fromkeys(map(key, items)))) or {}
+        write_lock = asyncio.Lock()
 
         async def store(item: MultimodalInput, vector: list[float]) -> None:
             if cache is not None:
-                await self._store_vectors(cache, {key(item): vector}, wait=not is_query)
+                await self._store_vectors(
+                    cache, {key(item): vector}, wait=not is_query, lock=write_lock
+                )
 
         # Without hits, keys are unneeded, and they need a cache and a resolved dimension.
         missing = list(

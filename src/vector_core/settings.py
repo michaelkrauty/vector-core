@@ -327,16 +327,6 @@ class VectorCoreSettings(BaseSettings):
         "file_lock_timeout",
         "global_vocab_cache_ttl",
         "circuit_breaker_reset_seconds",
-        mode="after",
-    )
-    @classmethod
-    def validate_non_negative_float(cls, v: float, info: ValidationInfo) -> float:
-        """Validate that float settings are non-negative."""
-        if v < 0:
-            raise ValueError(f"{info.field_name} must be non-negative, got {v}")
-        return v
-
-    @field_validator(
         "embedding_document_retry_timeout_seconds",
         "embedding_query_retry_timeout_seconds",
         "bm25_k1",
@@ -374,6 +364,20 @@ class VectorCoreSettings(BaseSettings):
         if self.dense_weight == 0 and self.sparse_weight == 0:
             raise ValueError("At least one of dense_weight or sparse_weight must be > 0")
         return self
+
+
+class _ProfileSettings(VectorCoreSettings):
+    """Validate a proposed profile without inheriting a broken active one or environment."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (init_settings,)
 
 
 _defaults: list[VectorCoreSettings] = []

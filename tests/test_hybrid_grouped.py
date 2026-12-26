@@ -192,6 +192,19 @@ async def test_grouped_both_disabled_skip_queries():
     client.query_points_groups.assert_not_called()
 
 
+@pytest.mark.parametrize("keys", [(1, "1"), ("1", 1)])
+async def test_group_ties_distinguish_numeric_and_string_keys(keys):
+    groups = [group(key, 10 if key == 1 else 20) for key in keys]
+    client = AsyncMock()
+    client.query_points_groups.return_value = GroupsResult(groups=groups)
+    client.retrieve.return_value = [g.hits[0] for g in groups]
+    searcher = searcher_with(client, dense_weight=1, sparse_weight=0)
+    results = await searcher.search(
+        "chunks", [1.0], SparseVector(indices=[], values=[]), group_by="file", limit=1
+    )
+    assert [r.id for r in results] == [10]
+
+
 async def test_grouped_timeout_cancels_branches_and_preserves_context(monkeypatch):
     monkeypatch.setattr(settings, "search_timeout", 0.01)
     cancelled = []

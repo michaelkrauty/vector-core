@@ -116,13 +116,19 @@ def test_copy_of_the_default_settings_is_independent(duplicate: Callable[[Any], 
 @pytest.mark.parametrize(
     "field",
     [
+        "dense_weight",
+        "sparse_weight",
+        "cache_max_size_gb",
+        "file_lock_timeout",
+        "global_vocab_cache_ttl",
+        "circuit_breaker_reset_seconds",
         "embedding_document_retry_timeout_seconds",
         "embedding_query_retry_timeout_seconds",
         "bm25_k1",
         "bm25_b",
     ],
 )
-def test_retry_budgets_and_bm25_parameters_must_be_finite(field: str, value: float) -> None:
+def test_float_settings_must_be_finite_and_nonnegative(field: str, value: float) -> None:
     with pytest.raises(ValidationError, match=f"{field} must be a finite number"):
         VectorCoreSettings(**{field: value})
 

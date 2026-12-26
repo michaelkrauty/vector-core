@@ -381,6 +381,46 @@ async def test_finalizer_cannot_publish_an_incomplete_fragment_group(resources):
     assert await migration.active_embedding_collection(storage, "corpus") == "corpus"
 
 
+@pytest.mark.parametrize(
+    ("vector", "dormant"), [("dense", False), ("sparse", False), ("dense", True)]
+)
+async def test_finalizer_cannot_publish_a_fragment_without_its_vectors(resources, vector, dormant):
+    storage, vocab = resources
+    raw = "alpha beta gamma " * 6
+    vocab.register_codebase("source", [set(vocab.tokenize(raw))])
+    await seed(storage, raw)
+
+    async def finalize(target):
+        points = await all_points(storage, target)
+        child = next(point for point in points.values() if is_derived_fragment(point.payload))
+        client = await storage.get_client()
+        await client.delete_vectors(target, [vector], points=[child.id])
+        if dormant:
+            await client.set_payload(target, {"embedding_dormant": True}, points=[child.id])
+
+    with pytest.raises(migration.EmbeddingMigrationError, match="vector"):
+        await migration.ensure_embedding_collection(
+            storage, "corpus", embedder(), resolve, finalize_candidate=finalize
+        )
+    assert await migration.active_embedding_collection(storage, "corpus") == "corpus"
+
+
+async def test_finalizer_cannot_publish_unmarked_text_without_sparse(resources):
+    storage, _ = resources
+    await seed(storage, "ordinary text")
+
+    async def finalize(target):
+        client = await storage.get_client()
+        point = PointStruct(id=8, vector={"dense": [1.0, 0.0]}, payload={"content": "extra"})
+        await client.upsert(target, [point], wait=True)
+
+    with pytest.raises(migration.EmbeddingMigrationError, match="missing vectors"):
+        await migration.ensure_embedding_collection(
+            storage, "corpus", embedder(), resolve, finalize_candidate=finalize
+        )
+    assert await migration.active_embedding_collection(storage, "corpus") == "corpus"
+
+
 async def test_fact_and_glossary_writers_keep_entity_counts_and_cover_tail(
     resources,
     tmp_path,

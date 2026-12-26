@@ -315,6 +315,38 @@ class TestVocabConsistency:
 class TestSaveLoad:
     """Tests for vocabulary persistence."""
 
+    def test_export_and_import_do_not_share_mutable_maps(self):
+        first = SparseVectorizer()
+        first.fit(["alpha"])
+        saved = first.save_vocab()
+        second = SparseVectorizer()
+        second.load_vocab(saved)
+        first.extend_vocab(["beta"])
+        second.extend_vocab(["gamma"])
+
+        assert saved["vocab"] == {"alpha": 0}
+        assert saved["idf"] == {"alpha": 1.0}
+        assert first.vectorize("gamma").indices == []
+        assert second.vectorize("beta").indices == []
+
+    def test_fuzzy_index_is_reused_only_until_the_vocabulary_changes(self):
+        vectorizer = SparseVectorizer()
+        vectorizer.fit(["alpha"])
+        saved = vectorizer.save_vocab()
+        assert vectorizer._fuzzy_index is None
+        assert vectorizer.vectorize_query("parsr").indices == []
+        first = vectorizer._fuzzy_index
+        assert first is not None
+        vectorizer.extend_vocab(["alpha"])
+        assert vectorizer.vectorize_query("alpah").indices == [0]
+        assert vectorizer._fuzzy_index is first
+        vectorizer.extend_vocab(["parser"])
+        assert vectorizer.vectorize_query("parsr").indices == [1]
+        vectorizer.load_vocab(saved)
+        assert vectorizer.vectorize_query("parsr").indices == []
+        vectorizer.fit(["parser"])
+        assert vectorizer.vectorize_query("parsr").indices == [0]
+
     def test_save_returns_dict(self):
         """save_vocab returns serializable dict."""
         vectorizer = SparseVectorizer()

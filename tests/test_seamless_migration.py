@@ -418,6 +418,76 @@ async def test_failed_first_publication_keeps_legacy_collection_usable(storage, 
     assert await active_embedding_collection(storage, "corpus") == "corpus"
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_lost_alias_after_an_unconfirmed_cutover_never_revives_legacy(
+    storage, monkeypatch, timeout
+):
+    await seed(storage)
+    client = await storage.get_client()
+    update = client.update_collection_aliases
+
+    async def commit(**kwargs):
+        result = await update(**kwargs)
+        if timeout:
+            raise TimeoutError("alias response lost")
+        # After the alias moves, even a persistent metadata outage must be safe.
+        patch.setattr(client, "set_payload", AsyncMock(side_effect=OSError("offline")))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "update_collection_aliases", commit)
+        if timeout:
+            with pytest.raises(EmbeddingMigrationError, match="alias response lost"):
+                await ensure_embedding_collection(storage, "corpus", embedder(), text)
+        else:
+            await ensure_embedding_collection(storage, "corpus", embedder(), text)
+    target = await active_embedding_collection(storage, "corpus")
+    assert target and target != "corpus"
+    await put(storage, target, point(4, "new after cutover", 3))
+    await drop_alias(storage)
+    with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
+        await active_embedding_collection(storage, "corpus")
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+async def test_rejected_alias_change_keeps_legacy_usable_and_allows_retry(
+    storage, monkeypatch, http_error
+):
+    await seed(storage)
+    client = await storage.get_client()
+    with monkeypatch.context() as patch:
+        rejected = UnexpectedResponse(400, "Rejected", b"", httpx.Headers()) if http_error else None
+        patch.setattr(
+            client, "update_collection_aliases", AsyncMock(side_effect=rejected, return_value=False)
+        )
+        with pytest.raises(EmbeddingMigrationError, match="[Rr]ejected"):
+            await run_embedding_migration(storage, "corpus", embedder(), text)
+    assert await active_embedding_collection(storage, "corpus") == "corpus"
+    assert (await run_embedding_migration(storage, "corpus", embedder(), text)).state == "published"
+
+
+@pytest.mark.parametrize("applied", [False, True])
+async def test_failed_marker_write_does_not_attempt_the_alias_swap(storage, monkeypatch, applied):
+    await seed(storage)
+    client = await storage.get_client()
+    update = AsyncMock(wraps=client.update_collection_aliases)
+    set_payload = client.set_payload
+
+    async def lose_response(collection, payload, **kwargs):
+        if payload["embedding_generation"].get("published"):
+            if applied:
+                await set_payload(collection, payload, **kwargs)
+            raise TimeoutError("marker response lost")
+        return await set_payload(collection, payload, **kwargs)
+
+    monkeypatch.setattr(client, "update_collection_aliases", update)
+    monkeypatch.setattr(client, "set_payload", lose_response)
+    with pytest.raises(EmbeddingMigrationError, match="marker response lost"):
+        await ensure_embedding_collection(storage, "corpus", embedder(), text)
+    update.assert_not_awaited()
+    assert await active_embedding_collection(storage, "corpus") == "corpus"
+
+
 # --- Copy ---
 
 
@@ -616,6 +686,101 @@ async def test_incomplete_fragment_group_is_rebuilt_on_resume(storage):
     assert embedded_texts(client) == ["short"]
 
 
+@pytest.mark.parametrize("missing_parent", [False, True])
+async def test_resume_reconciles_fragments_of_changed_and_deleted_sources(storage, missing_parent):
+    await seed(storage, 1)
+    removed = "00000000-0000-0000-0000-000000000003"
+    await put(storage, "corpus", point(2, "old text " * 12), point(removed, "obsolete " * 12))
+    built = await run_embedding_migration(
+        storage, "corpus", embedder(max_input_bytes=30), text, vectorize=vectorize, build_only=True
+    )
+    target = built.target_collection
+    if missing_parent:
+        # A previous repair may already have deleted the incomplete canonical points.
+        await remove(storage, target, 2, removed)
+    else:
+        raw = await storage.get_client()
+        await raw.delete_vectors(target, ["dense"], points=[2, removed])
+    await put(storage, "corpus", point(2, "short"))
+    await remove(storage, "corpus", removed)
+
+    client = embedder(max_input_bytes=30)
+    result = await run_embedding_migration(storage, "corpus", client, text, vectorize=vectorize)
+    assert result.target_collection == target
+    assert embedded_texts(client) == ["short"]
+    assert (result.embedded_sources, result.reused_sources, result.deleted_sources) == (1, 1, 1)
+    assert set(await records(storage, target)) == {0, 1, 2}
+    assert await contents(storage, target) == await contents(storage, "corpus")
+
+
+async def test_resume_drops_a_damaged_child_after_its_source_shrinks(storage):
+    await seed(storage, 1)
+    await put(storage, "corpus", point(2, "old text " * 12))
+    client = embedder(max_input_bytes=30)
+    built = await run_embedding_migration(
+        storage, "corpus", client, text, vectorize=vectorize, build_only=True
+    )
+    target = built.target_collection
+    candidate = await records(storage, target)
+    child = next(r for r in candidate.values() if is_derived_fragment(r.payload))
+    marker = dict(child.payload[FRAGMENT_KEY])
+    del marker["index"]
+    raw = await storage.get_client()
+    await raw.set_payload(target, {FRAGMENT_KEY: marker}, points=[child.id])
+    await put(storage, "corpus", point(2, "short"))
+
+    result = await run_embedding_migration(storage, "corpus", client, text, vectorize=vectorize)
+    assert result.target_collection == target
+    assert (result.embedded_sources, result.reused_sources) == (1, 1)
+    assert set(await records(storage, target)) == {0, 1, 2}
+    assert await contents(storage, target) == await contents(storage, "corpus")
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize(
+    ("missing", "dormant"), [("dense", False), ("sparse", False), ("dense", True)]
+)
+async def test_reuse_repairs_only_the_group_with_an_incomplete_child(
+    storage, rollback, missing, dormant
+):
+    await seed(storage, 1)
+    raw_text = "long text " * 12
+    await put(storage, "corpus", point(2, raw_text))
+    first = await run_embedding_migration(
+        storage,
+        "corpus",
+        embedder(max_input_bytes=30),
+        text,
+        vectorize=vectorize,
+        build_only=not rollback,
+    )
+    target = first.target_collection
+    if rollback:
+        active = await run_embedding_migration(storage, "corpus", embedder("B"), text)
+    before = await records(storage, target)
+    child = next(key for key, record in before.items() if is_derived_fragment(record.payload))
+    raw = await storage.get_client()
+    await raw.delete_vectors(target, [missing], points=[child])
+    if dormant:
+        await raw.set_payload(target, {"embedding_dormant": True}, points=[child])
+    client = embedder(max_input_bytes=30)
+    if rollback:
+        damaged = await records(storage, target)
+        with pytest.raises(EmbeddingMigrationError, match="embedder"):
+            await rollback_embedding_migration(storage, "corpus")
+        assert await active_embedding_collection(storage, "corpus") == active.target_collection
+        assert await records(storage, target) == damaged
+        result = await rollback_embedding_migration(
+            storage, "corpus", embedder=client, vectorize=vectorize
+        )
+    else:
+        result = await run_embedding_migration(storage, "corpus", client, text, vectorize=vectorize)
+    assert result.target_collection == target
+    assert (result.embedded_sources, result.reused_sources) == (1, 1)
+    assert "".join(embedded_texts(client)) == raw_text
+    assert (await records(storage, target))[child] == before[child]
+
+
 async def test_build_fails_if_source_is_superseded(storage):
     await seed(storage)
     client = embedder("A")
@@ -656,6 +821,7 @@ async def test_interrupted_shrink_is_completed_on_resume(storage):
             await run(build_only=True)
     result = await run()
     assert result.state == "published"
+    assert (result.embedded_sources, result.reused_sources) == (0, 2)
     assert len(await records(storage, result.target_collection)) == 3
 
 
@@ -748,6 +914,18 @@ async def test_failed_rollback_keeps_the_retained_manifest(storage, monkeypatch,
     assert await active_embedding_collection(storage, "corpus") == second
 
 
+async def test_rejected_rollback_preserves_publication_evidence(storage, monkeypatch):
+    first, second = await migrate_twice(storage)
+    client = await storage.get_client()
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "update_collection_aliases", AsyncMock(return_value=False))
+        with pytest.raises(EmbeddingMigrationError, match="rejected"):
+            await rollback_embedding_migration(storage, "corpus")
+    assert await active_embedding_collection(storage, "corpus") == second
+    assert (await manifest(storage, first))["published"] is True
+    assert (await rollback_embedding_migration(storage, "corpus")).target_collection == first
+
+
 async def test_rollback_rejects_unusable_targets(storage):
     with pytest.raises(EmbeddingMigrationError, match="no generation"):
         await rollback_embedding_migration(storage, "corpus")
@@ -798,6 +976,57 @@ async def test_list_and_prune_generations(storage):
     assert set(await storage.list_collections()) == existing - {second, building}
     with pytest.raises(ValueError, match="non-negative"):
         await prune(keep_retained=-1)
+
+
+async def test_prune_keeps_builds_when_the_active_pointer_is_missing(storage):
+    await migrate_twice(storage)
+    await run_embedding_migration(storage, "corpus", embedder("C"), text, build_only=True)
+    await drop_alias(storage)
+    before = await storage.list_collections()
+    removed = await prune_embedding_generations(
+        storage, keep_retained=0, include_building=True, dry_run=False
+    )
+    assert removed == []
+    assert await storage.list_collections() == before
+
+
+async def test_prune_skips_an_index_if_alias_snapshots_disagree(storage, monkeypatch):
+    first, _ = await migrate_twice(storage)
+    client = await storage.get_client()
+    before = await client.get_aliases()
+    await rollback_embedding_migration(storage, "corpus")
+    after = await client.get_aliases()
+    assert await active_embedding_collection(storage, "corpus") == first
+
+    # A stale alias read must not make the newly active generation look unused.
+    monkeypatch.setattr(client, "get_aliases", AsyncMock(side_effect=[before, after]))
+    assert await migration._prunable(storage, "corpus", 0, True) == []
+
+
+async def test_prune_keeps_a_generation_pinned_during_inventory(storage, monkeypatch):
+    first, _ = await migrate_twice(storage)
+    client = await storage.get_client()
+    get_aliases = client.get_aliases
+    reads = 0
+
+    async def pin_during_inventory():
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            await client.update_collection_aliases(
+                change_aliases_operations=[
+                    CreateAliasOperation(
+                        create_alias=CreateAlias(collection_name=first, alias_name="pinned")
+                    )
+                ]
+            )
+        return await get_aliases()
+
+    monkeypatch.setattr(client, "get_aliases", pin_during_inventory)
+    assert await prune_embedding_generations(storage, keep_retained=0, dry_run=False) == []
+    assert await storage.collection_exists(first)
+    aliases = {a.alias_name: a.collection_name for a in (await get_aliases()).aliases}
+    assert aliases["pinned"] == first
 
 
 async def test_manifest_survives_indexer_metadata(storage):

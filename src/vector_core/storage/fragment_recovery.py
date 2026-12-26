@@ -163,11 +163,14 @@ async def replace_fragment_group(
         _upsert_copy_points,
     )
 
+    def ids(group: list[PointStruct]) -> dict[int | str, None]:
+        # Qdrant returns UUIDs as strings even when the writer supplies UUID objects.
+        return dict.fromkeys(str(p.id) if isinstance(p.id, UUID) else p.id for p in group)
+
     client = await storage.get_client()
-    previous_ids = {point.id for point in previous}
-    current_ids = {point.id for point in points}
-    introduced = [point.id for point in points if point.id not in previous_ids]
-    stale = [point.id for point in previous if point.id not in current_ids]
+    previous_ids, current_ids = ids(previous), ids(points)
+    introduced = [point_id for point_id in current_ids if point_id not in previous_ids]
+    stale = [point_id for point_id in previous_ids if point_id not in current_ids]
     journal_task = asyncio.create_task(
         asyncio.to_thread(
             _save_journal,

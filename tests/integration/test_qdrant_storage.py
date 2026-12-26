@@ -1,11 +1,13 @@
 """Integration tests for QdrantStorage with real Qdrant."""
 
+import socket
 from uuid import uuid4
 
 import pytest
 from qdrant_client.models import FieldCondition, MatchValue
 
 from vector_core.embeddings.sparse import SparseVector
+from vector_core.storage.hybrid import HybridSearcher
 from vector_core.storage.qdrant import (
     QdrantConnectionError,
     QdrantStorage,
@@ -14,6 +16,34 @@ from vector_core.storage.qdrant import (
 )
 
 from .conftest import generate_uuid_point_id, requires_qdrant
+
+
+@requires_qdrant
+async def test_server_ties_are_ordered_before_truncation(qdrant_storage, test_collection):
+    searcher = HybridSearcher(qdrant_storage)
+    for point_id in (2, 1):
+        dense = [0.0] * 128
+        dense[point_id - 1] = 1.0
+        await qdrant_storage.upsert_point(
+            test_collection,
+            point_id,
+            dense,
+            SparseVector(indices=[0, 1], values=[float(point_id), 1.0]),
+            {"key": point_id},
+        )
+    for dense_weight, sparse_weight in ((1, 1), (1, 0), (0, 1)):
+        # Opposite ranks in the two branches, or a direct tie in just one.
+        both = dense_weight == sparse_weight
+        hits = await searcher.search(
+            test_collection,
+            [1.0, 0.0 if both else 1.0] + [0.0] * 126,
+            SparseVector(indices=[0 if both else 1], values=[1.0]),
+            limit=1,
+            prefetch_limit=4,
+            dense_weight=dense_weight,
+            sparse_weight=sparse_weight,
+        )
+        assert [(hit.id, hit.payload["key"]) for hit in hits] == [(1, 1)]
 
 
 @requires_qdrant
@@ -39,10 +69,13 @@ class TestQdrantStorageConnection:
 
     async def test_connection_error(self):
         """Connection error on invalid URL."""
-        storage = QdrantStorage(url="http://localhost:9999")
-        with pytest.raises(QdrantConnectionError):
-            await storage.collection_exists("test")
-        await storage.close()
+        # Reserve a port without listening, rather than guessing one is free.
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            storage = QdrantStorage(url=f"http://127.0.0.1:{closed.getsockname()[1]}")
+            with pytest.raises(QdrantConnectionError):
+                await storage.collection_exists("test")
+            await storage.close()
 
 
 @requires_qdrant

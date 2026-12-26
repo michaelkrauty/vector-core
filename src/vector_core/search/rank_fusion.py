@@ -47,7 +47,26 @@ def reciprocal_rank_fusion(
         Fused results ordered by descending RRF score, then best rank, then key.
         The representative ``item`` is the first-seen item for that key.
     """
+    return _fuse_ranked_lists(
+        ranked_lists,
+        key=key,
+        limit=max(1, int(limit or 1)),
+        k=k,
+        weights=weights,
+        prefer_best_rank=True,
+    )
 
+
+def _fuse_ranked_lists(
+    ranked_lists: Sequence[Sequence[T]],
+    *,
+    key: Callable[[T], K],
+    limit: int | None,
+    k: int,
+    weights: Sequence[float] | None,
+    prefer_best_rank: bool,
+) -> list[RankFusionResult[T, K]]:
+    """Apply the caller's tie rule before discarding candidates beyond the limit."""
     if weights is None:
         normalized_weights = [1.0] * len(ranked_lists)
     else:
@@ -76,11 +95,13 @@ def reciprocal_rank_fusion(
             best_ranks[item_key] = min(best_ranks.get(item_key, rank), rank)
             ranks_by_list.setdefault(item_key, {}).setdefault(list_index, rank)
 
-    def sort_key(item_key: K) -> tuple[float, int, str]:
-        return (-scores[item_key], best_ranks[item_key], str(item_key))
+    def sort_key(item_key: K) -> tuple[float, int | str, str]:
+        if prefer_best_rank:
+            return (-scores[item_key], best_ranks[item_key], str(item_key))
+        return (-scores[item_key], str(item_key), type(item_key).__name__)
 
     fused: list[RankFusionResult[T, K]] = []
-    for item_key in sorted(scores, key=sort_key)[: max(1, int(limit or 1))]:
+    for item_key in sorted(scores, key=sort_key)[:limit]:
         fused.append(
             RankFusionResult(
                 key=item_key,

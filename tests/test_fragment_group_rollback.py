@@ -6,6 +6,7 @@ import threading
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
 import pytest
 from qdrant_client import AsyncQdrantClient
@@ -67,6 +68,31 @@ async def snapshot(storage):
 
 def journals():
     return list((settings.cache_dir / "embedding-fragment-recovery").glob("*.json"))
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_uuid_replacement_never_deletes_its_own_parent(storage, monkeypatch, fail):
+    parent = UUID("bf05a13b-3aba-4e34-ab02-dc72d78628af")
+    await upsert_fragment_group(storage, "corpus", await group("original", str(parent)))
+    replacement = await group("replacement", str(parent))
+    replacement[0].id = parent
+    if fail:
+        client = await storage.get_client()
+        write = client.upsert
+
+        async def lose_response(*args, **kwargs):
+            await write(*args, **kwargs)
+            monkeypatch.setattr(client, "upsert", write)
+            raise RuntimeError("response lost")
+
+        monkeypatch.setattr(client, "upsert", lose_response)
+        with pytest.raises(RuntimeError, match="response lost"):
+            await upsert_fragment_group(storage, "corpus", replacement)
+    else:
+        await upsert_fragment_group(storage, "corpus", replacement)
+    after = await snapshot(storage)
+    assert after[str(parent)][0]["content"] == ("original" if fail else "replacement")
+    assert journals() == []
 
 
 async def replacement(storage, monkeypatch, *, existing=True):

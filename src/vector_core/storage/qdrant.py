@@ -35,6 +35,7 @@ from qdrant_client.models import (
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.errors import public_url
 from vector_core.settings import settings
+from vector_core.utils.async_helpers import _gather_requests
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,7 @@ class QdrantStorage:
         self._client: AsyncQdrantClient | None = None
         # The tasks that close replaced clients, each with the event that ends its wait
         self._retiring: dict[asyncio.Task[None], asyncio.Event] = {}
+        self._health_lock = asyncio.Lock()
         self._health_check_interval = health_check_interval
         self._last_health_check: float = 0.0
         self._healthy = False
@@ -174,15 +176,19 @@ class QdrantStorage:
             self._healthy = False
             self._last_health_check = 0.0
 
-        # Check health periodically
-        now = time.monotonic()
-        if now - self._last_health_check >= self._health_check_interval:
-            if not await self.check_health():
-                # Connection unhealthy - force reconnect
-                url = public_url(self.url)
-                logger.warning(f"Qdrant health check failed, reconnecting to {url}")
-                await self._reconnect()
+        client, checked = self._client, self._last_health_check
+        if time.monotonic() - checked < self._health_check_interval:
+            return client
 
+        # A concurrent caller may have checked or replaced this client while we waited.
+        async with self._health_lock:
+            if self._client is client and self._last_health_check == checked:
+                if not await self.check_health() and self._client is client:
+                    url = public_url(self.url)
+                    logger.warning(f"Qdrant health check failed, reconnecting to {url}")
+                    await self._reconnect()
+        if self._client is None:
+            raise QdrantConnectionError("Qdrant client closed during health check")
         return self._client
 
     async def _retire(self, client: AsyncQdrantClient, now: asyncio.Event) -> None:
@@ -221,23 +227,25 @@ class QdrantStorage:
         Returns:
             True if healthy, False otherwise
         """
-        if self._client is None:
+        client = self._client
+        if client is None:
             return False
 
         try:
             async with asyncio.timeout(timeout):
-                await self._client.get_collections()
-            self._healthy = True
-            self._last_health_check = time.monotonic()
-            return True
+                await client.get_collections()
         except TimeoutError:
             logger.warning(f"Qdrant health check timed out after {timeout}s")
-            self._healthy = False
-            return False
         except Exception as e:
             logger.warning(f"Qdrant health check failed: {e}")
+        else:
+            if self._client is client:
+                self._healthy = True
+                self._last_health_check = time.monotonic()
+                return True
+        if self._client is client:
             self._healthy = False
-            return False
+        return False
 
     @property
     def is_healthy(self) -> bool:
@@ -250,8 +258,11 @@ class QdrantStorage:
             await client.close()
             if self._client is client:  # Another task may have replaced it meanwhile.
                 self._client = None
-        self._healthy = False
-        self._last_health_check = 0.0
+        if self._client is None:
+            # A contended lock is bound to its loop. Reopening can use another one.
+            self._health_lock = asyncio.Lock()
+            self._healthy = False
+            self._last_health_check = 0.0
         # Those replaced in an event loop that has ended cannot be closed any more.
         loop = asyncio.get_running_loop()
         while tasks := [task for task in self._retiring if task.get_loop() is loop]:
@@ -416,7 +427,7 @@ class QdrantStorage:
         # Run all batches concurrently (limited by semaphore)
         try:
             async with asyncio.timeout(settings.qdrant_operation_timeout):
-                await asyncio.gather(*(upsert_with_retry(batch) for batch in batches))
+                await _gather_requests(*(upsert_with_retry(batch) for batch in batches))
         except TimeoutError as e:
             # Bare TimeoutError has empty __str__, so the MCP tool layer
             # surfaces a useless "Error executing tool X: " at the client.

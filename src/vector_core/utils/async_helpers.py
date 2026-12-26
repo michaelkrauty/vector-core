@@ -1,4 +1,4 @@
-"""Async utility functions for thread-safe singleton initialization."""
+"""Async request coordination and thread-safe singleton initialization."""
 
 import asyncio
 import logging
@@ -16,6 +16,30 @@ _init_lock_creation_lock = threading.Lock()
 
 # Store locks per event loop to avoid cross-loop issues
 _init_locks: dict[int, asyncio.Lock] = {}
+
+
+async def _gather_requests(*requests: Awaitable[T]) -> list[T]:
+    """Stop sibling requests on failure and wait for their cleanup before returning."""
+    tasks = [asyncio.ensure_future(request) for request in requests]
+    results = asyncio.gather(*tasks)
+    try:
+        # Only this function should cancel requests, not gather as well.
+        return await asyncio.shield(results)
+    except BaseException as error:
+        for task in tasks:
+            task.cancel()
+        # Consume the original gather's exception too. Further cancellation of
+        # the caller must not interrupt a request's asynchronous cleanup.
+        drained = asyncio.gather(results, *tasks, return_exceptions=True)
+        cancellation = None
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if cancellation is not None:
+            raise cancellation from error
+        raise
 
 
 class SingletonInitError(Exception):

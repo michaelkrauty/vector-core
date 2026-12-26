@@ -37,6 +37,42 @@ async def test_failed_batch_cancels_and_joins_siblings(tmp_path: Path) -> None:
         await client.close()
 
 
+async def test_cancelled_batch_waits_for_each_request_to_unwind() -> None:
+    client = EmbeddingClient(dim=2, batch_size=1, concurrency=2, global_concurrency=0)
+    started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+    async def embed(texts: list[str]) -> list[list[float]]:
+        if texts == ["a"]:
+            await asyncio.Event().wait()
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            finished.set()
+        return []
+
+    client._embed_prepared_batch = embed
+    task = asyncio.create_task(client.embed_all(["a", "b"]))
+    try:
+        async with asyncio.timeout(10):
+            await started.wait()
+            task.cancel()
+            await cleaning.wait()
+            await asyncio.sleep(0)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert finished.is_set()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+
+
 @pytest.mark.parametrize("mode", ["fixed", "discovered", "multimodal"])
 async def test_completed_batches_survive_failure_across_clients(tmp_path: Path, mode: str) -> None:
     path = tmp_path / "cache.db"

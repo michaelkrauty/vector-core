@@ -7,7 +7,8 @@ import re
 import shutil
 import tempfile
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -187,18 +188,20 @@ def set_active_profile(
 ) -> Path:
     """Select a profile globally, or for one server, and return the updated file's path."""
     path = _require_path(path)
-    config = load_embedding_config(path)
-    if config is None:
-        raise ValueError(f"Embedding config {path} does not exist")
-    resolve_profile_name(config, profile_name=profile_name)
-    if profile_name not in config.profiles:
+    if not profile_name:
         raise ValueError("An embedding profile name is required")
-    kwargs = selected_profile_kwargs(config, profile_name)
-    _validate_profile_settings(kwargs, config.path, profile_name)
-    if service_name is None:
-        _update(path, None, "active", profile_name)
-    else:
-        _update(path, "servers", service_name, profile_name)
+    if service_name is not None and not service_name.strip():
+        raise ValueError("A service name is required")
+    with _locked_config(path) as config:
+        if config is None:
+            raise ValueError(f"Embedding config {path} does not exist")
+        resolve_profile_name(config, profile_name=profile_name)
+        kwargs = selected_profile_kwargs(config, profile_name)
+        _validate_profile_settings(kwargs, config.path, profile_name)
+        if service_name is None:
+            _update(config.path, None, "active", profile_name)
+        else:
+            _update(config.path, "servers", service_name, profile_name)
     return path
 
 
@@ -214,10 +217,10 @@ def _validate_profile_settings(
     kwargs: Mapping[str, Any], path: Path, name: str
 ) -> None:
     """Validate translated profile values against VectorCoreSettings."""
-    from vector_core.settings import VectorCoreSettings  # noqa: PLC0415
+    from vector_core.settings import _ProfileSettings  # noqa: PLC0415
 
     try:
-        VectorCoreSettings.model_validate(dict(kwargs))
+        _ProfileSettings(**kwargs)
     except ValidationError as error:
         raise ValueError(
             f"Invalid embedding config {path}: profile {name!r}: "
@@ -228,10 +231,24 @@ def _validate_profile_settings(
 def clear_server_override(service_name: str, *, path: Path | None = None) -> Path:
     """Remove one server's override, if any, and return the config file's path."""
     path = _require_path(path)
-    config = load_embedding_config(path)
-    if config is not None and service_name in config.servers:
-        _update(path, "servers", service_name, None)
+    with _locked_config(path) as config:
+        if config is not None and service_name in config.servers:
+            _update(config.path, "servers", service_name, None)
     return path
+
+
+@contextmanager
+def _locked_config(path: Path) -> Iterator[EmbeddingProfileConfig | None]:
+    """Serialize selections even through symlinks and across atomic replacements."""
+    from vector_core.utils.locking import file_lock  # noqa: PLC0415
+
+    destination = path.resolve()
+    if not destination.exists():
+        yield None
+        return
+    # Do not read the timeout from settings: the current profile may be invalid.
+    with file_lock(destination, timeout=10.0):
+        yield load_embedding_config(destination)
 
 
 def _require_path(path: Path | None) -> Path:
@@ -241,10 +258,16 @@ def _require_path(path: Path | None) -> Path:
     return path
 
 
+def _layout(text: str) -> dict[str, Any]:
+    # Compare float spellings, not values: an unused profile can contain NaN,
+    # which never compares equal. The tuple distinguishes it from a TOML string.
+    return tomllib.loads(text, parse_float=lambda token: (token,))
+
+
 def _update(path: Path, table: str | None, key: str, value: str | None) -> None:
     """Set or remove one string, preserving comments and layout, and replace the file atomically."""
     text = path.read_bytes().decode("utf-8")
-    expected = tomllib.loads(text)
+    expected = _layout(text)
     target = expected if table is None else expected.setdefault(table, {})
     if value is None:
         target.pop(key)
@@ -253,21 +276,20 @@ def _update(path: Path, table: str | None, key: str, value: str | None) -> None:
     updated = _edit_toml(text, table, key, value)
     # The line edit does not understand all TOML. Never write what it got wrong.
     try:
-        correct = tomllib.loads(updated) == expected
+        correct = _layout(updated) == expected
     except tomllib.TOMLDecodeError:
         correct = False
     if not correct:
         raise ValueError(f"Cannot update {key!r} in the layout of {path}; edit the file directly")
 
-    destination = path.resolve()  # Keep a symlinked config a symlink.
-    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as file:
             file.write(updated.encode("utf-8"))
             file.flush()
             os.fsync(file.fileno())
-        shutil.copymode(destination, temporary)
-        os.replace(temporary, destination)
+        shutil.copymode(path, temporary)
+        os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise

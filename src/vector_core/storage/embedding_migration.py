@@ -38,8 +38,10 @@ from qdrant_client.models import (
     FilterSelector,
     HasIdCondition,
     HasVectorCondition,
+    IsEmptyCondition,
     MatchAny,
     MatchValue,
+    PayloadField,
     PayloadSchemaType,
     PointsList,
     PointStruct,
@@ -69,6 +71,7 @@ from vector_core.storage.embedding_fragments import (
 )
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text as _resolve_shared
 from vector_core.storage.embedding_sources import stored_embedding_input, stored_embedding_text
+from vector_core.storage.fragment_recovery import _delete_ids, _settle
 from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage, sparse_indices
 from vector_core.utils.locking import async_file_lock
 
@@ -284,8 +287,8 @@ async def _active_alias(client: Any, logical_name: str) -> str | None:
 async def active_embedding_collection(storage: QdrantStorage, logical_name: str) -> str | None:
     """Read the discovery pointer, falling back to an untouched legacy collection.
 
-    Raises when a generation was published but its pointer is gone, as any
-    legacy collection is then stale and a new index would be empty.
+    Raises when a generation may have been published but its pointer is gone,
+    as any legacy collection could be stale and a new index would be empty.
     """
     client = await storage.get_client()
     if active := await _active_alias(client, logical_name):
@@ -297,8 +300,7 @@ async def active_embedding_collection(storage: QdrantStorage, logical_name: str)
             if _is_not_found(error):  # Deleted since it was listed.
                 continue
             raise
-        # A schema 2 generation that is ready but not yet published has no alias
-        # because it is being cut over, or because its cutover failed.
+        # Ready alone does not imply that an alias change was attempted.
         if (
             manifest is not None
             and manifest.get("logical_name") == logical_name
@@ -488,6 +490,25 @@ async def _update_manifest(storage: QdrantStorage, collection: str, **fields: An
 _DERIVED = FieldCondition(key=f"{FRAGMENT_KEY}.index", range=Range(gt=0))
 _METADATA = FieldCondition(key="type", match=MatchValue(value="__metadata__"))
 _DORMANT = FieldCondition(key=EMBEDDING_DORMANT_KEY, match=MatchValue(value=True))
+# Only unfragmented media can omit sparse vectors or be dormant. Its source
+# is validated when comparing copies and when inspecting a finalizer's output.
+_MEDIA = Filter(
+    must=[IsEmptyCondition(is_empty=PayloadField(key=FRAGMENT_KEY))],
+    must_not=[IsEmptyCondition(is_empty=PayloadField(key=EMBEDDING_SOURCE_KEY))],
+)
+_MISSING_VECTORS = Filter(
+    must_not=[HasIdCondition(has_id=[0])],
+    should=[
+        Filter(must_not=[HasVectorCondition(has_vector="dense"), Filter(must=[_MEDIA, _DORMANT])]),
+        Filter(must_not=[HasVectorCondition(has_vector="sparse"), _MEDIA]),
+    ]
+)
+
+
+async def _incomplete_groups(storage: QdrantStorage, target: str) -> set[int | str]:
+    """Mark whole groups for repair without deleting points or fetching dense vectors."""
+    records = storage.scroll_records(target, [_MISSING_VECTORS], payload_fields=[FRAGMENT_KEY])
+    return {_source_id(record) async for record in records}
 
 
 async def _count_sources(client: Any, collection: str | None) -> int:
@@ -703,6 +724,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     vectorize: Vectorize | None = None,
     copy_batch_points: int | None = None,
     reuse: bool = False,
+    incomplete: set[int | str] | None = None,
     live: bool = False,
     on_window: Callable[[_CopyStats], Awaitable[None]] | None = None,
 ) -> _CopyStats:
@@ -710,8 +732,9 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
 
     ``copy_batch_points`` sources are embedded together, by default as many as
     keep every request slot of the embedder busy. ``reuse`` keeps the target's
-    copies of unchanged sources. ``live`` leaves out sources that are being
-    replaced or have no readable text, for a later locked pass.
+    copies of unchanged sources. ``incomplete`` tracks damaged groups across
+    passes until their replacements succeed. ``live`` leaves out sources that
+    are being replaced or have no readable text, for a later locked pass.
     """
     if copy_batch_points is None:
         copy_batch_points = embedder.batch_size * embedder.concurrency if embedder else 1
@@ -720,6 +743,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     target = generation.physical_name
     stats = _CopyStats()
     pending: list[_PendingCopy] = []
+    cleanup: list[int | str] = []
     left_out = 0
 
     def leave_out(record: Any, problem: str) -> None:
@@ -748,6 +772,8 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 child_payload=child_payload,
                 vectorize=vectorize,
             )
+            if incomplete:
+                incomplete.difference_update(item.record.id for item in pending)
             pending.clear()
         if on_window is not None:
             await on_window(stats)
@@ -767,15 +793,16 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 with_vectors=["dense", "sparse"] if media_page else ["sparse"],
             )
             existing = {record.id: record for record in found}
-            # A copy that an interrupted replacement shrank to one point may still
-            # have its former fragments. Replace it again to remove them.
+            # An interrupted repair may have shrunk or removed a canonical
+            # point without retiring its former children.
             stale = await _parents_with_fragments(
                 client,
                 target,
                 [
-                    cast(int | str, record.id)
-                    for record in found
-                    if _is_single_point(record.payload or {})
+                    record.id
+                    for record in page
+                    if record.id not in existing
+                    or _is_single_point(existing[record.id].payload or {})
                 ],
             )
         for record in page:
@@ -807,34 +834,37 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                         f"Point {record.id!r} cannot be omitted without a source finalizer"
                     )
                 continue
+            sparse = record.vector.get("sparse") if isinstance(record.vector, dict) else None
+            if not isinstance(sparse, (SparseVector, dict)):
+                sparse = None
+            # Two missing sparse vectors do not make a reusable text copy.
+            if sparse is None and media is None:
+                raise EmbeddingMigrationError(f"Point {record.id!r} has no retained sparse vector")
             stats.source_ids.add(record.id)
             copy = existing.get(record.id)
             if (
                 copy is not None
-                and record.id not in stale
+                and (not incomplete or record.id not in incomplete)
                 and _same_source(payload, copy.payload or {})
                 and _copy_fits_space(copy, media, generation.identity)
             ):
                 points = await _reusable_points(client, target, record, copy)
-                if points:
+                if points and (record.id not in stale or FRAGMENT_KEY in (copy.payload or {})):
+                    if record.id in stale:
+                        # A verified singleton already covers the entire new source.
+                        # Only deletion of its former children was interrupted.
+                        cleanup.append(record.id)
                     stats.points += points
                     stats.reused += 1
                     continue
-            sparse = record.vector.get("sparse") if isinstance(record.vector, dict) else None
-            if not isinstance(sparse, (SparseVector, dict)):
-                sparse = None
-            # Media points may be dense-only; text points always retain a sparse vector.
-            if sparse is None and media is None:
-                raise EmbeddingMigrationError(f"Point {record.id!r} has no retained sparse vector")
             if embedder is None and (media is None or _embeddable(generation.identity, media)):
                 # Raised before writing anything, so a target stays untouched.
                 raise _EmbedderRequiredError(
                     "Source points changed since cutover; "
                     "an embedder for the target generation is required"
                 )
-            pending.append(
-                _PendingCopy(record, payload, text or "", sparse, copy is not None, media)
-            )
+            replaces = copy is not None or record.id in stale
+            pending.append(_PendingCopy(record, payload, text or "", sparse, replaces, media))
             # Without an embedder only dormant copies are pending; they are
             # written once the whole source is known to need no embedding.
             if embedder is not None and (
@@ -845,7 +875,29 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     await flush()
     if not live:
         await _verify_fragment_orphans(await storage.get_client(), source)
+    # A rollback without the required embedder must not mutate the target.
+    for parent in cleanup:
+        await _delete_stale_fragments(await storage.get_client(), target, parent)
     return stats
+
+
+async def _delete_stale_fragments(
+    client: Any, target: str, parent: int | str, keep: Sequence[PointStruct] = ()
+) -> None:
+    await client.delete(
+        target,
+        points_selector=FilterSelector(
+            filter=Filter(
+                must=[
+                    FieldCondition(key=f"{FRAGMENT_KEY}.parent_id", match=MatchValue(value=parent)),
+                    _DERIVED,
+                ],
+                must_not=[HasIdCondition(has_id=[point.id for point in keep])] if keep else None,
+            )
+        ),
+        wait=True,
+        ordering=WriteOrdering.STRONG,
+    )
 
 
 async def _copy_window(  # noqa: PLR0917
@@ -891,23 +943,7 @@ async def _copy_window(  # noqa: PLR0917
     await _upsert_copy_points(client, target, batch)
     for item in window:
         if item.replaces:
-            await client.delete(
-                target,
-                points_selector=FilterSelector(
-                    filter=Filter(
-                        must=[
-                            FieldCondition(
-                                key=f"{FRAGMENT_KEY}.parent_id",
-                                match=MatchValue(value=item.record.id),
-                            ),
-                            _DERIVED,
-                        ],
-                        must_not=[HasIdCondition(has_id=[point.id for point in batch])],
-                    )
-                ),
-                wait=True,
-                ordering=WriteOrdering.STRONG,
-            )
+            await _delete_stale_fragments(client, target, item.record.id, batch)
     stats.points += len(batch)
     stats.embedded += len(window) - len(dormant)
     stats.dormant += len(dormant)
@@ -976,46 +1012,29 @@ async def _text_points(  # noqa: PLR0917
 
 async def _delete_removed_sources(client: Any, target: str, source_ids: set[int | str]) -> int:
     """Delete the target's copies of sources, with their fragments, that no longer exist."""
-    removed: list[int | str] = []
+    removed: set[int | str] = set()
     offset = None
     while True:
         records, offset = await client.scroll(
             target,
             limit=1000,
             offset=offset,
-            scroll_filter=Filter(must_not=[_DERIVED]),
-            with_payload=False,
+            with_payload=[FRAGMENT_KEY],
             with_vectors=False,
         )
-        removed.extend(
-            record.id for record in records if record.id != 0 and record.id not in source_ids
-        )
+        # A previous interruption may have left only children. Delete by point
+        # ID so even a partial cleanup can be retried without the parent.
+        stale = []
+        for record in records:
+            if record.id == 0 or record.id in source_ids:
+                continue
+            owner = _source_id(record)
+            if owner not in source_ids:
+                removed.add(owner)
+                stale.append(record.id)
+        await _delete_ids(client, target, stale)
         if offset is None:
             break
-    for start in range(0, len(removed), 128):
-        ids = removed[start : start + 128]
-        # One condition cannot match both integer and string parents.
-        by_type = ([i for i in ids if isinstance(i, int)], [i for i in ids if isinstance(i, str)])
-        await client.delete(
-            target,
-            points_selector=FilterSelector(
-                filter=Filter(
-                    should=[
-                        HasIdCondition(has_id=list(ids)),
-                        *(
-                            FieldCondition(
-                                key=f"{FRAGMENT_KEY}.parent_id",
-                                match=MatchAny(any=cast(Any, values)),
-                            )
-                            for values in by_type
-                            if values
-                        ),
-                    ]
-                )
-            ),
-            wait=True,
-            ordering=WriteOrdering.STRONG,
-        )
     return len(removed)
 
 
@@ -1142,35 +1161,46 @@ def _marker_or_none(record: Any) -> dict[str, Any] | None:
         return None
 
 
+def _source_id(record: Any) -> int | str:
+    """Only a valid derived marker can claim another point as its owner."""
+    marker = _marker_or_none(record)
+    owner = marker["parent_id"] if marker and marker["index"] > 0 else record.id
+    return cast(int | str, owner)
+
+
 async def _verify_fragment_orphans(client: Any, source: str) -> None:
     async for fault in _fragment_faults(client, source):
         raise EmbeddingMigrationError(fault)
 
 
-async def _verify_candidate_fragments(client: Any, target: str) -> None:
+async def _verify_candidate_fragments(client: Any, generation: CollectionGeneration) -> None:
     """A finalizer may replace groups, but every retained group must be complete."""
+    target = generation.physical_name
     offset = None
     while True:
         records, offset = await client.scroll(
             target,
             limit=_PAGE_SOURCES,
             offset=offset,
-            scroll_filter=Filter(
-                must_not=[
-                    _DERIVED,
-                ]
-            ),
+            scroll_filter=Filter(must_not=[_DERIVED, HasIdCondition(has_id=[0])]),
             with_payload=True,
             with_vectors=False,
         )
         for record in records:
             payload = record.payload or {}
             marker = fragment_marker(payload)
-            if marker is None:
-                continue
-            await _verify_fragment_group(
-                client, target, cast(int | str, record.id), payload, marker
-            )
+            if marker is not None:
+                await _verify_fragment_group(
+                    client, target, cast(int | str, record.id), payload, marker
+                )
+            elif EMBEDDING_SOURCE_KEY in payload:
+                media = stored_embedding_input(payload)
+                if (
+                    media is not None
+                    and payload.get(EMBEDDING_DORMANT_KEY)
+                    and _embeddable(generation.identity, media)
+                ):
+                    raise EmbeddingMigrationError("Finalizer left embeddable media dormant")
         if offset is None:
             await _verify_fragment_orphans(client, target)
             return
@@ -1251,7 +1281,9 @@ def _exception_description(error: Exception) -> str:
     return " caused by ".join(descriptions)
 
 
-async def _publish(storage: QdrantStorage, logical_name: str, physical_name: str) -> None:
+async def _publish(
+    storage: QdrantStorage, logical_name: str, physical_name: str, *, already_published: bool
+) -> None:
     client = await storage.get_client()
     aliases = await client.get_aliases()
     alias_name = _alias_name(logical_name)
@@ -1266,22 +1298,32 @@ async def _publish(storage: QdrantStorage, logical_name: str, physical_name: str
             )
         )
     )
-    # Cancellation must not release the operation lock while a publication can
-    # still commit in the background. After completion, propagate cancellation.
-    publishing = asyncio.create_task(
-        client.update_collection_aliases(change_aliases_operations=operations)
-    )
-    cancelled = False
-    while True:
+
+    async def commit() -> None:
+        # Fence legacy fallback before sending the swap. A lost response or a
+        # crash after the swap must not leave a first publication unrecorded.
+        may_have_committed = False
         try:
-            await asyncio.shield(publishing)
-            break
-        except asyncio.CancelledError:
-            if publishing.done():
-                publishing.result()
-                raise
-            cancelled = True
-    if cancelled:
+            if not already_published:
+                await _update_manifest(storage, physical_name, published=True)
+            may_have_committed = True
+            if await client.update_collection_aliases(change_aliases_operations=operations):
+                return
+            may_have_committed = False
+            raise EmbeddingMigrationError(f"Qdrant rejected alias change for {alias_name!r}")
+        except Exception as error:
+            # Only undo a new fence for an unsent or explicitly rejected swap.
+            # An absent alias after a timeout does not prove the request failed.
+            rejected = (
+                isinstance(error, UnexpectedResponse)
+                and error.status_code in (400, 401, 403, 404, 409, 422)
+            )
+            if not already_published and (not may_have_committed or rejected):
+                await _update_manifest(storage, physical_name, published=False)
+            raise
+
+    # Cancellation must not release the writer lock before the outcome settles.
+    if await _settle(asyncio.create_task(commit())):
         raise asyncio.CancelledError
 
 
@@ -1404,18 +1446,17 @@ async def _finish_cutover(
         raise EmbeddingMigrationError("Candidate point count does not match the completed copy")
     if finalize_candidate is not None:
         await finalize_candidate(target)
-        await _verify_candidate_fragments(client, target)
+        await _verify_candidate_fragments(client, generation)
+        if await _incomplete_groups(storage, target):
+            raise EmbeddingMigrationError("Finalized candidate has missing vectors")
     await _copy_indexes(storage, index_source, target, payload_indexes)
     if metadata is None:
         metadata = await storage.get_metadata(target)
     await _write_manifest(storage, generation, source, metadata or {}, "ready", **cutover)
     await _verify_generation(storage, generation)
-    await _publish(storage, generation.logical_name, target)
-    try:
-        # Only a missing alias of a published generation is a fault.
-        await _update_manifest(storage, target, published=True)
-    except Exception:
-        logger.warning("Could not record publication of %s", target, exc_info=True)
+    await _publish(
+        storage, generation.logical_name, target, already_published=cutover.get("published", False)
+    )
 
 
 def _incomplete(source: str | None, target: str, error: Exception) -> EmbeddingMigrationError:
@@ -1823,11 +1864,6 @@ async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cu
         total = await _count_sources(client, source)
         if found:
             generation = CollectionGeneration(logical_name, found[0], identity, True)
-            # Without points that lack a dense vector, their sources are embedded again.
-            bare = Filter(must_not=[HasVectorCondition(has_vector="dense"), _DORMANT])
-            records = storage.scroll_records(found[0], [bare], payload_fields=["type"])
-            incomplete: list[Any] = [record.id async for record in records]
-            await storage.delete_points(found[0], incomplete)
         else:
             generation = await _create_candidate(
                 storage,
@@ -1840,6 +1876,7 @@ async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cu
                 total_sources=total,
             )
         target = generation.physical_name
+        incomplete = await _incomplete_groups(storage, target) if found else set()
 
         async def copy(
             stage: Literal["build", "catch_up"], *, reuse: bool = True, live: bool = True
@@ -1863,6 +1900,7 @@ async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cu
                 vectorize=vectorize,
                 copy_batch_points=copy_batch_points,
                 reuse=reuse,
+                incomplete=incomplete,
                 live=live,
                 on_window=progress,
             )
@@ -1983,6 +2021,7 @@ async def rollback_embedding_migration(
             )
         generation = CollectionGeneration(logical_name, target, manifest.identity, True)
         await _verify_generation(storage, generation)
+        incomplete = await _incomplete_groups(storage, target)
 
         async def copy(client: EmbeddingClient | None) -> _CopyStats:
             return await _copy_points(
@@ -1995,6 +2034,7 @@ async def rollback_embedding_migration(
                 child_payload=child_payload,
                 vectorize=vectorize,
                 reuse=True,
+                incomplete=incomplete,
             )
 
         try:
@@ -2045,6 +2085,13 @@ async def list_embedding_generations(
     storage: QdrantStorage, logical_name: str | None = None
 ) -> list[GenerationInfo]:
     """List physical generations, by logical name and then newest first."""
+    generations, _ = await _generation_inventory(storage, logical_name)
+    return generations
+
+
+async def _generation_inventory(
+    storage: QdrantStorage, logical_name: str | None
+) -> tuple[list[GenerationInfo], set[tuple[str, str]]]:
     client = await storage.get_client()
     aliases = {
         (alias.alias_name, alias.collection_name) for alias in (await client.get_aliases()).aliases
@@ -2085,7 +2132,7 @@ async def list_embedding_generations(
             )
         )
     result.sort(key=lambda info: (info.active, info.epoch, info.updated_at or ""), reverse=True)
-    return sorted(result, key=lambda info: info.logical_name)
+    return sorted(result, key=lambda info: info.logical_name), aliases
 
 
 async def referenced_media(storage: QdrantStorage) -> set[str]:
@@ -2157,16 +2204,20 @@ async def prune_embedding_generations(
 async def _prunable(
     storage: QdrantStorage, logical_name: str, keep_retained: int, include_building: bool
 ) -> list[GenerationInfo]:
+    generations, observed = await _generation_inventory(storage, logical_name)
     client = await storage.get_client()
-    aliased = {alias.collection_name for alias in (await client.get_aliases()).aliases}
-    generations = await list_embedding_generations(storage, logical_name)
-    unused = [info for info in generations if info.collection not in aliased]
+    aliases = {
+        alias.alias_name: alias.collection_name for alias in (await client.get_aliases()).aliases
+    }
     active = next((info for info in generations if info.active), None)
-    removable: list[GenerationInfo] = []
-    if active is not None:
-        ready = [info for info in unused if info.state == "ready"]
-        ready.sort(key=lambda info: info.collection != active.previous_collection)
-        removable = ready[keep_retained:]
+    if active is None or active.collection != aliases.get(_alias_name(logical_name)):
+        return []
+    # Keep every pin seen on either side of the inventory scan.
+    aliased = set(aliases.values()) | {name for _, name in observed}
+    unused = [info for info in generations if info.collection not in aliased]
+    ready = [info for info in unused if info.state == "ready"]
+    ready.sort(key=lambda info: info.collection != active.previous_collection)
+    removable = ready[keep_retained:]
     if include_building:
         removable += [info for info in unused if info.state == "building"]
     return removable

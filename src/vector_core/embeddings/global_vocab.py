@@ -12,7 +12,8 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ from vector_core.embeddings.tokenization import (
 )
 from vector_core.settings import settings
 from vector_core.utils.locking import file_lock
-from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore
+from vector_core.utils.sqlite import SQLiteConfig, ThreadSafeSQLiteStore, keeps_open
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,22 @@ SQLITE_MAX_INTEGER = 2**63 - 1
 _CONTRIBUTION_QUERY_BATCH = 500
 
 
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """Pin all lookups for one vector, without ending a caller's transaction."""
+    if conn.in_transaction:
+        yield
+    else:
+        with conn:
+            conn.execute("BEGIN")
+            yield
+
+
+def _total_documents(conn: sqlite3.Connection) -> int:
+    (total,) = conn.execute("SELECT SUM(doc_count) FROM codebase_doc_counts").fetchone()
+    return int(total or 0)
+
+
 def average_document_length(conn: sqlite3.Connection) -> float:
     """Mean number of distinct tokens per document, or 0.0 while it is unknown.
 
@@ -50,7 +67,7 @@ def average_document_length(conn: sqlite3.Connection) -> float:
     try:
         length, documents = conn.execute(
             "SELECT TOTAL(total_length), TOTAL(doc_count) FROM codebase_doc_counts "
-            "WHERE length_updated = last_updated"
+            "WHERE length_updated = last_updated AND total_length IS NOT NULL"
         ).fetchone()
     except sqlite3.OperationalError as error:
         if "no such column" not in str(error):
@@ -67,7 +84,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
     - Append-only vocabulary indices (tokens never change index once assigned)
     - Per-codebase contribution tracking for clean removal
     - BM25 document vectors (TF and length only), IDF computed at query time
-    - Thread-safe with per-thread connections (via ThreadSafeSQLiteStore)
+    - Per-thread connections and a shared observer for fuzzy cache invalidation
 
     A document's length is its number of distinct tokens. Registration records
     each document as a token set, so the lengths of a codebase always add up to
@@ -179,6 +196,8 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             tuple[dict[str, int], dict[str, int], FuzzyCandidateIndex] | None
         ) = None
         self._cache_lock = threading.Lock()
+        self._cache_observer: sqlite3.Connection | None = None
+        self._cache_version: int | None = None
         # Cache TTL for multi-server consistency (configurable via settings)
         self._cache_ttl = cache_ttl if cache_ttl is not None else settings.global_vocab_cache_ttl
         self._cache_timestamp: float = 0.0
@@ -269,9 +288,10 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
     def _lacks_lengths(conn: sqlite3.Connection) -> bool:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(codebase_doc_counts)")}
         return (
-            "length_updated" not in columns
+            not {"length_updated", "total_length"} <= columns
             or conn.execute(
-                "SELECT 1 FROM codebase_doc_counts WHERE length_updated IS NOT last_updated LIMIT 1"
+                "SELECT 1 FROM codebase_doc_counts "
+                "WHERE length_updated IS NOT last_updated OR total_length IS NULL LIMIT 1"
             ).fetchone()
             is not None
         )
@@ -294,7 +314,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             UPDATE codebase_doc_counts SET length_updated = last_updated, total_length = (
                 SELECT CAST(TOTAL(doc_freq) AS INTEGER) FROM codebase_contributions
                 WHERE codebase_contributions.codebase_id = codebase_doc_counts.codebase_id
-            ) WHERE length_updated IS NOT last_updated OR ?
+            ) WHERE length_updated IS NOT last_updated OR total_length IS NULL OR ?
             """,
             (recompute,),
         )
@@ -305,7 +325,17 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         self._doc_freq_cache = None
         self._total_docs_cache = None
         self._fuzzy_index_cache = None
+        self._cache_version = None
         self._cache_timestamp = 0.0
+
+    def _close_connections(self) -> None:
+        # keeps_open defers this until the last active query finishes.
+        super()._close_connections()
+        with self._cache_lock:
+            if self._cache_observer is not None:
+                self._cache_observer.close()
+                self._cache_observer = None
+            self._clear_caches_locked()
 
     def _invalidate_cache(self) -> None:
         """Invalidate all in-memory caches."""
@@ -316,89 +346,94 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         """Discard process-local vocabulary snapshots before a coordinated read."""
         self._invalidate_cache()
 
-    def _is_cache_expired(self) -> bool:
-        """Check if cache has expired based on TTL."""
-        return (time.time() - self._cache_timestamp) > self._cache_ttl
+    def _data_version(self, conn: sqlite3.Connection) -> int:
+        """Observe all writers from one read-only connection under _cache_lock."""
+        if self._cache_observer is None:
+            # Use the file SQLite opened, even if the working directory changed.
+            filename = conn.execute("PRAGMA database_list").fetchone()[2]
+            if not filename:  # A private in-memory database has no other reader.
+                return conn.total_changes
+            self._cache_observer = sqlite3.connect(
+                f"{Path(filename).as_uri()}?mode=ro", uri=True, check_same_thread=False
+            )
+        return int(self._cache_observer.execute("PRAGMA data_version").fetchone()[0])
 
-    def _refresh_cache_if_expired(self) -> None:
-        """Invalidate cache if TTL has expired (with double-checked locking).
+    @staticmethod
+    def _read_maps(conn: sqlite3.Connection) -> tuple[dict[str, int], dict[str, int], int]:
+        """Share the token strings between the two maps, without buffering all rows."""
+        vocab: dict[str, int] = {}
+        frequencies: dict[str, int] = {}
+        with _read_snapshot(conn):
+            rows = conn.execute("SELECT token, idx, doc_freq FROM vocabulary")
+            for token, idx, frequency in rows:
+                vocab[token] = idx
+                frequencies[token] = frequency
+            total = _total_documents(conn)
+        return vocab, frequencies, total
 
-        Uses double-checked locking to ensure only one thread invalidates
-        the cache when TTL expires, preventing unnecessary DB queries.
+    @keeps_open
+    def _snapshot(
+        self, conn: sqlite3.Connection | None = None
+    ) -> tuple[dict[str, int], dict[str, int], int]:
+        """Return the TTL snapshot, checking for intervening commits for a live query.
 
-        Safety note: This pattern is safe in CPython due to the GIL (Global
-        Interpreter Lock), which ensures atomic reads of the simple boolean
-        check in _is_cache_expired(). The GIL prevents data races on the
-        individual cache attributes. For alternative Python implementations
-        without a GIL (e.g., future no-GIL Python), this would need a lock
-        on the first check as well. Documented as intentional design decision.
+        SQLite data versions are comparable only on the same connection. All
+        threads sample the same observer before starting a read. A racing commit
+        can then cause an extra refresh but never label old maps with a new version.
         """
-        if self._is_cache_expired():
-            with self._cache_lock:
-                # Double-check after acquiring lock
-                if self._is_cache_expired():
-                    self._clear_caches_locked()
+        live = conn is not None
+        conn = conn or self._get_conn()
+        if conn.in_transaction:
+            # Do not publish a caller's older snapshot or uncommitted data.
+            return self._read_maps(conn)
+        with self._cache_lock:
+            cached = None
+            if (
+                self._vocab_cache is not None
+                and self._doc_freq_cache is not None
+                and self._total_docs_cache is not None
+                and time.monotonic() - self._cache_timestamp < self._cache_ttl
+            ):
+                cached = self._vocab_cache, self._doc_freq_cache, self._total_docs_cache
+                if not live:
+                    return cached
+            version = self._data_version(conn)
+            if cached is not None and self._cache_version == version:
+                return cached
+            snapshot = self._read_maps(conn)
+            self._vocab_cache, self._doc_freq_cache, self._total_docs_cache = snapshot
+            self._fuzzy_index_cache = None
+            self._cache_timestamp = time.monotonic()
+            self._cache_version = version
+            return snapshot
 
     def _get_vocab(self) -> dict[str, int]:
         """Get vocabulary mapping (token -> index), using cache with TTL."""
-        self._refresh_cache_if_expired()
-
-        with self._cache_lock:
-            if self._vocab_cache is not None:
-                return self._vocab_cache
-            # Read and publish under the same lock as invalidation. Otherwise a
-            # pre-commit read can publish after a writer's invalidation and
-            # resurrect a stale cache until the next TTL expiry.
-            conn = self._get_conn()
-            cursor = conn.execute("SELECT token, idx FROM vocabulary")
-            vocab = {row[0]: row[1] for row in cursor.fetchall()}
-            self._vocab_cache = vocab
-            if self._cache_timestamp == 0.0:
-                self._cache_timestamp = time.time()
-            return vocab
+        return self._snapshot()[0]
 
     def _get_doc_freq(self) -> dict[str, int]:
         """Get document frequency mapping (token -> count), using cache with TTL."""
-        self._refresh_cache_if_expired()
-
-        with self._cache_lock:
-            if self._doc_freq_cache is not None:
-                return self._doc_freq_cache
-            conn = self._get_conn()
-            cursor = conn.execute("SELECT token, doc_freq FROM vocabulary")
-            doc_freq = {row[0]: row[1] for row in cursor.fetchall()}
-            self._doc_freq_cache = doc_freq
-            if self._cache_timestamp == 0.0:
-                self._cache_timestamp = time.time()
-            return doc_freq
+        return self._snapshot()[1]
 
     @property
+    @keeps_open
     def total_docs(self) -> int:
         """Total document count across all codebases."""
-        self._refresh_cache_if_expired()
-
-        with self._cache_lock:
-            if self._total_docs_cache is not None:
-                return self._total_docs_cache
-            conn = self._get_conn()
-            cursor = conn.execute("SELECT SUM(doc_count) FROM codebase_doc_counts")
-            row = cursor.fetchone()
-            total = row[0] or 0
-            self._total_docs_cache = total
-            if self._cache_timestamp == 0.0:
-                self._cache_timestamp = time.time()
-            return total
+        return _total_documents(self._get_conn())
 
     @property
+    @keeps_open
     def average_length(self) -> float:
         """Mean number of distinct tokens per registered document; 0.0 if unknown."""
         return average_document_length(self._get_conn())
 
     @property
+    @keeps_open
     def vocab_size(self) -> int:
         """Total unique tokens in vocabulary."""
-        return len(self._get_vocab())
+        return int(self._get_conn().execute("SELECT COUNT(*) FROM vocabulary").fetchone()[0])
 
+    @keeps_open
     def get_codebase_doc_count(self, codebase_id: str) -> int:
         """Get document count for a specific codebase."""
         conn = self._get_conn()
@@ -408,6 +443,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         row = cursor.fetchone()
         return row[0] if row else 0
 
+    @keeps_open
     def get_tokens_by_indices(self, indices: list[int]) -> dict[int, str]:
         """Return the current token for every requested sparse index.
 
@@ -516,18 +552,12 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
 
     @staticmethod
     def _validate_frequency_delta(
-        conn: sqlite3.Connection,
-        token: str,
+        current: int,
         delta: int,
     ) -> None:
         """Ensure a positive aggregate-frequency delta cannot overflow SQLite."""
         if delta <= 0:
             return
-        row = conn.execute(
-            "SELECT doc_freq FROM vocabulary WHERE token = ?",
-            (token,),
-        ).fetchone()
-        current = row[0] if row else 0
         if type(current) is not int or current < 0 or current > SQLITE_MAX_INTEGER:
             raise RuntimeError("stored document frequency is outside the SQLite INTEGER range")
         if delta > SQLITE_MAX_INTEGER or current > SQLITE_MAX_INTEGER - delta:
@@ -566,6 +596,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             len(tokens_per_doc),
         )
 
+    @keeps_open
     def register_codebase_frequencies(
         self,
         codebase_id: str,
@@ -617,30 +648,28 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     # Get existing vocab (fresh read within transaction)
                     existing_tokens = self._lookup(conn, new_doc_freq)
 
-                    # Add new tokens to vocabulary
-                    for token in new_doc_freq:
-                        if token not in existing_tokens:
+                    # The batched lookup already has each frequency after removal.
+                    for token, freq in new_doc_freq.items():
+                        if token in existing_tokens:
+                            self._validate_frequency_delta(existing_tokens[token][1], freq)
+                            conn.execute(
+                                "UPDATE vocabulary SET doc_freq = doc_freq + ? WHERE token = ?",
+                                (freq, token),
+                            )
+                        else:
                             conn.execute(
                                 """INSERT INTO vocabulary (token, idx, doc_freq, created_at)
-                                VALUES (?, ?, 0, ?)""",
-                                (token, next_idx, now),
+                                VALUES (?, ?, ?, ?)""",
+                                (token, next_idx, freq, now),
                             )
                             next_idx += 1
                             new_tokens_count += 1
-
-                    # Update doc_freq for all tokens
-                    for token, freq in new_doc_freq.items():
-                        self._validate_frequency_delta(conn, token, freq)
-                        conn.execute(
-                            "UPDATE vocabulary SET doc_freq = doc_freq + ? WHERE token = ?",
-                            (freq, token),
-                        )
 
                     # Store per-codebase contributions
                     conn.executemany(
                         """INSERT INTO codebase_contributions (codebase_id, token, doc_freq)
                         VALUES (?, ?, ?)""",
-                        [(codebase_id, token, freq) for token, freq in new_doc_freq.items()],
+                        ((codebase_id, token, freq) for token, freq in new_doc_freq.items()),
                     )
 
                     # Update doc count
@@ -684,45 +713,27 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         codebase_id: str,
     ) -> None:
         """Remove a codebase's contribution from global doc_freq."""
-        # Get old contributions
-        cursor = conn.execute(
-            "SELECT token, doc_freq FROM codebase_contributions WHERE codebase_id = ?",
+        # Stream the old contribution directly into the updates. Its tokens
+        # can number in the millions during a full replacement.
+        contributions = conn.execute(
+            "SELECT doc_freq, token FROM codebase_contributions WHERE codebase_id = ?",
             (codebase_id,),
         )
-        old_contributions = cursor.fetchall()
-
-        if not old_contributions:
-            # A codebase can hold a document count with no token contributions,
-            # for instance after an incremental removal established a zero row.
-            # Returning here would strand it, leaving an unregistered codebase
-            # visible through get_codebase_ids() and counted by stats().
-            conn.execute(
-                "DELETE FROM codebase_doc_counts WHERE codebase_id = ?",
-                (codebase_id,),
-            )
-            return
-
-        # Decrement global doc_freq
-        # Floored at zero for the same reason as the incremental path: a
-        # negative document frequency makes vectorize_query raise.
-        for token, freq in old_contributions:
-            conn.execute(
-                "UPDATE vocabulary SET doc_freq = MAX(doc_freq - ?, 0) WHERE token = ?",
-                (freq, token),
-            )
-
-        # Remove contribution records
+        conn.executemany(
+            "UPDATE vocabulary SET doc_freq = MAX(doc_freq - ?, 0) WHERE token = ?",
+            contributions,
+        )
         conn.execute(
             "DELETE FROM codebase_contributions WHERE codebase_id = ?",
             (codebase_id,),
         )
-
-        # Remove doc count
+        # A codebase can have a document count but no token contributions.
         conn.execute(
             "DELETE FROM codebase_doc_counts WHERE codebase_id = ?",
             (codebase_id,),
         )
 
+    @keeps_open
     def unregister_codebase(self, codebase_id: str) -> None:
         """
         Remove a codebase's vocabulary contribution.
@@ -754,6 +765,9 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                 except sqlite3.Error as e:
                     conn.rollback()
                     logger.error(f"SQLite error unregistering codebase {codebase_id}: {e}")
+                    raise
+                except BaseException:
+                    conn.rollback()
                     raise
 
         self._invalidate_cache()
@@ -837,31 +851,29 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             found.update((token, (idx, doc_freq)) for token, idx, doc_freq in rows)
         return found
 
-    def _warn_if_count_was_lost(self, conn: sqlite3.Connection, codebase_id: str) -> None:
-        """Report a codebase holding contributions with no document count.
+    @staticmethod
+    def _orphan_length(conn: sqlite3.Connection, codebase_id: str) -> int:
+        """Recover the length of a codebase with contributions but no count.
 
         That combination means it was maintained incrementally by a release
         whose bare ``UPDATE`` discarded the count. The figure was never written
         and cannot be reconstructed here, so the row established by this call
         starts from this call's delta; only a full re-registration restores it.
         """
-        has_count = conn.execute(
-            "SELECT 1 FROM codebase_doc_counts WHERE codebase_id = ?",
+        (length,) = conn.execute(
+            "SELECT CAST(TOTAL(doc_freq) AS INTEGER) FROM codebase_contributions "
+            "WHERE codebase_id = ?",
             (codebase_id,),
         ).fetchone()
-        if has_count is not None:
-            return
-        has_contributions = conn.execute(
-            "SELECT 1 FROM codebase_contributions WHERE codebase_id = ? LIMIT 1",
-            (codebase_id,),
-        ).fetchone()
-        if has_contributions is not None:
+        if length:
             logger.warning(
                 f"Codebase '{codebase_id}' has vocabulary contributions but no document "
                 f"count; its historical count was never recorded and cannot be recovered. "
                 f"Re-register the full corpus to restore accurate IDF weighting."
             )
+        return int(length)
 
+    @keeps_open
     def update_codebase_incremental(  # noqa: PLR0912, PLR0915
         self,
         codebase_id: str,
@@ -908,6 +920,10 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
             for token in doc_tokens:
                 removed_freq[token] += 1
         if any(
+            not isinstance(token, str) or not token for token in chain(added_freq, removed_freq)
+        ):
+            raise ValueError("incremental tokens must be nonempty strings")
+        if any(
             frequency > SQLITE_MAX_INTEGER
             for frequency in chain(added_freq.values(), removed_freq.values())
         ):
@@ -925,7 +941,8 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                 try:
                     self._fill_lengths(conn)
                     current_row = conn.execute(
-                        "SELECT doc_count FROM codebase_doc_counts WHERE codebase_id = ?",
+                        "SELECT doc_count, total_length FROM codebase_doc_counts "
+                        "WHERE codebase_id = ?",
                         (codebase_id,),
                     ).fetchone()
                     current_count = current_row[0] if current_row else 0
@@ -961,7 +978,9 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                             next_idx += 1
                             new_tokens_count += 1
 
-                    self._warn_if_count_was_lost(conn, codebase_id)
+                    current_length = (
+                        current_row[1] if current_row else self._orphan_length(conn, codebase_id)
+                    )
 
                     # One delta per token drives both the global counter and
                     # this codebase's contribution, so the aggregate stays equal
@@ -969,7 +988,8 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     deltas = self._contribution_deltas(conn, codebase_id, added_freq, removed_freq)
 
                     for token, delta in deltas.items():
-                        self._validate_frequency_delta(conn, token, delta)
+                        # Every positive delta was included in the batched lookup.
+                        self._validate_frequency_delta(existing_tokens.get(token, (0, 0))[1], delta)
                         # Floored at zero as a backstop. The delta above is what
                         # keeps this honest, but a document frequency counts
                         # documents and can never be negative, and query
@@ -992,40 +1012,29 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                             (codebase_id, token, delta, delta),
                         )
 
-                    # Clean up zero-count contributions
-                    conn.execute(
-                        "DELETE FROM codebase_contributions "
-                        "WHERE codebase_id = ? AND doc_freq <= 0",
-                        (codebase_id,),
-                    )
+                        # Only a removal can have settled at zero. Use the full
+                        # primary key instead of scanning every token on each edit.
+                        if delta < 0:
+                            conn.execute(
+                                "DELETE FROM codebase_contributions "
+                                "WHERE codebase_id = ? AND token = ? AND doc_freq <= 0",
+                                (codebase_id, token),
+                            )
 
-                    # Update doc count. A codebase that has never registered
-                    # has no row here, and a bare UPDATE would match nothing:
-                    # its tokens would enter the vocabulary while its document
-                    # count stayed absent, reading as zero forever and skewing
-                    # the IDF weights every codebase in this database shares.
-                    #
-                    # Both branches are floored at zero. total_docs is the sum
-                    # of these counts and is the numerator of the query weight
-                    # log((total + 1) / (df + 1)) + 1, so a negative total
-                    # makes vectorize_query raise a math domain error for every
-                    # codebase in the database, not just this one.
-                    length_change = max(
-                        min(sum(deltas.values()), SQLITE_MAX_INTEGER), -SQLITE_MAX_INTEGER
+                    total_length = max(
+                        0, min(current_length + sum(deltas.values()), SQLITE_MAX_INTEGER)
                     )
                     conn.execute(
                         """
                         INSERT INTO codebase_doc_counts
                             (codebase_id, doc_count, last_updated, total_length, length_updated)
-                        VALUES (?, MAX(?, 0), ?, MAX(?, 0), ?)
+                        VALUES (?, ?, ?, ?, ?)
                         ON CONFLICT(codebase_id) DO UPDATE
-                        SET doc_count = MAX(doc_count + ?, 0), last_updated = ?,
-                            total_length = MAX(total_length + ?, 0), length_updated = ?
+                        SET doc_count = excluded.doc_count, last_updated = excluded.last_updated,
+                            total_length = excluded.total_length,
+                            length_updated = excluded.length_updated
                         """,
-                        (
-                            *(codebase_id, net_doc_change, now, length_change, now),
-                            *(net_doc_change, now, length_change, now),
-                        ),
+                        (codebase_id, replacement_count, now, total_length, now),
                     )
 
                     conn.commit()
@@ -1051,6 +1060,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         self._invalidate_cache()
         return new_tokens_count
 
+    @keeps_open
     def vectorize_document(
         self, text: str, *, bm25_k1: float | None = None, bm25_b: float | None = None
     ) -> SparseVector:
@@ -1077,21 +1087,20 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         if not counts:
             return SparseVector(indices=[], values=[])
 
-        with self._cache_lock:
-            vocab = None if self._is_cache_expired() else self._vocab_cache
-        if vocab is None:
-            # Loading the whole vocabulary would only pay off if it stayed cached.
-            found = self._lookup(self._get_conn(), counts)
-            vocab = {token: idx for token, (idx, _) in found.items()}
-        average = self.average_length
+        # The fuzzy cache may predate a registration by another process. Never
+        # omit new dimensions from a document that will be stored persistently.
+        conn = self._get_conn()
+        with _read_snapshot(conn):
+            found = self._lookup(conn, counts)
+            average = average_document_length(conn) if b and k1 and found else 0.0
         return SparseVector.from_weights(
             {
-                vocab[token]: bm25_weight(count, len(counts), average, k1, b)
-                for token, count in counts.items()
-                if token in vocab
+                idx: bm25_weight(counts[token], len(counts), average, k1, b)
+                for token, (idx, _) in found.items()
             }
         )
 
+    @keeps_open
     def vectorize_query(
         self,
         query: str,
@@ -1122,25 +1131,29 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         if not tokens:
             return SparseVector(indices=[], values=[])
 
-        known = self._lookup(self._get_conn(), tokens)
-        total = self.total_docs
+        conn = self._get_conn()
+        with _read_snapshot(conn):
+            known = self._lookup(conn, tokens)
+            total = _total_documents(conn) if known else 0
 
         def idf(doc_freq: int) -> float:
-            # With smoothing: log((N + 1) / (df + 1)) + 1. The two are read
-            # separately, so N may lag behind a registration that raised df.
+            # Historical databases can have contributions with no document count.
             return math.log((max(total, doc_freq) + 1) / (doc_freq + 1)) + 1
 
-        weights = {idx: idf(doc_freq) for idx, doc_freq in known.values()}
-        if fuzzy and (misspelt := correctable_tokens(query, tokens, known)):
-            # Only fuzzy matching needs the whole vocabulary.
-            vocab, frequencies = self._get_vocab(), self._get_doc_freq()
-            candidates = self._fuzzy_candidates(vocab, frequencies)
-            for token in misspelt:
-                match, similarity = candidates.best_match(token, fuzzy_threshold)
-                if match is not None:
-                    # Discounted by match quality; an exact match keeps its full weight
-                    weight = idf(frequencies.get(match, 0)) * similarity
-                    weights[vocab[match]] = max(weight, weights.get(vocab[match], 0.0))
+        if not fuzzy or not correctable_tokens(query, tokens, known):
+            return SparseVector.from_weights({idx: idf(freq) for idx, freq in known.values()})
+
+        # A writer may have committed since the indexed lookup. Use the same
+        # full snapshot for exact terms, possible corrections and their IDF.
+        vocab, frequencies, total = self._snapshot(conn)
+        weights = {vocab[token]: idf(frequencies[token]) for token in tokens if token in vocab}
+        candidates = self._fuzzy_candidates(vocab, frequencies)
+        for token in correctable_tokens(query, tokens, vocab):
+            match, similarity = candidates.best_match(token, fuzzy_threshold)
+            if match is not None:
+                # Discounted by match quality; an exact match keeps its full weight
+                weight = idf(frequencies[match]) * similarity
+                weights[vocab[match]] = max(weight, weights.get(vocab[match], 0.0))
         return SparseVector.from_weights(weights)
 
     def _fuzzy_candidates(
@@ -1194,6 +1207,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         """
         return self._fuzzy_candidates(vocab, doc_freq).best_match(token, threshold)
 
+    @keeps_open
     def get_codebase_ids(self) -> list[str]:
         """Get every ID holding either a document count or token contribution."""
         conn = self._get_conn()
@@ -1206,6 +1220,7 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
         )
         return [row[0] for row in cursor.fetchall()]
 
+    @keeps_open
     def rebuild_aggregate_doc_frequencies(self) -> None:
         """Make every global frequency and length equal the sum of codebase contributions.
 
@@ -1248,48 +1263,49 @@ class GlobalVocabulary(ThreadSafeSQLiteStore):
                     conn.execute("DROP TABLE temp.aggregate_doc_freq")
                     self._fill_lengths(conn, recompute=True)
                     conn.commit()
-                except sqlite3.Error:
+                except BaseException:
                     conn.rollback()
                     raise
         self._invalidate_cache()
 
+    @keeps_open
     def get_codebase_stats(self, codebase_id: str) -> dict[str, Any] | None:
         """Get statistics for a specific codebase."""
         conn = self._get_conn()
         cursor = conn.execute(
-            "SELECT doc_count, last_updated FROM codebase_doc_counts WHERE codebase_id = ?",
+            """
+            SELECT doc_count, last_updated,
+                   (SELECT COUNT(*) FROM codebase_contributions
+                    WHERE codebase_id = counts.codebase_id)
+            FROM codebase_doc_counts AS counts WHERE codebase_id = ?
+            """,
             (codebase_id,),
         )
         row = cursor.fetchone()
         if not row:
             return None
 
-        cursor = conn.execute(
-            "SELECT COUNT(*) FROM codebase_contributions WHERE codebase_id = ?",
-            (codebase_id,),
-        )
-        token_count = cursor.fetchone()[0]
-
         return {
             "codebase_id": codebase_id,
             "doc_count": row[0],
-            "token_count": token_count,
+            "token_count": row[2],
             "last_updated": row[1],
         }
 
+    @keeps_open
     def stats(self) -> dict[str, Any]:
         """Get global vocabulary statistics."""
         conn = self._get_conn()
-
-        cursor = conn.execute("SELECT COUNT(*) FROM vocabulary")
-        vocab_size = cursor.fetchone()[0]
-
-        cursor = conn.execute("SELECT COUNT(*) FROM codebase_doc_counts")
-        codebase_count = cursor.fetchone()[0]
+        vocab_size, codebase_count, total = conn.execute(
+            """
+            SELECT (SELECT COUNT(*) FROM vocabulary), COUNT(*), COALESCE(SUM(doc_count), 0)
+            FROM codebase_doc_counts
+            """
+        ).fetchone()
 
         return {
             "vocab_size": vocab_size,
-            "total_docs": self.total_docs,
+            "total_docs": total,
             "codebase_count": codebase_count,
             "db_path": str(self.db_path),
         }

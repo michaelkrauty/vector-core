@@ -389,6 +389,24 @@ class TestFuseResults:
         result = searcher.fuse_results([], [])
         assert result == []
 
+    def test_fuse_uses_first_rank_and_payload_of_repeated_point(self, searcher):
+        dense = [
+            SearchResult(1, 0.9, {"title": "first"}),
+            SearchResult(2, 0.8, {}),
+            SearchResult(1, 0.7, {"title": "repeated"}),
+        ]
+        assert searcher.fuse_results(dense, []) == [
+            SearchResult(1, 0.5 / 61, {"title": "first"}),
+            SearchResult(2, 0.5 / 62, {}),
+        ]
+
+    def test_fuse_disabled_branch_cannot_supply_hits_or_payloads(self, searcher):
+        dense = [SearchResult(1, 1.0, {"source": "dense"}), SearchResult(2, 0.8, {})]
+        sparse = [SearchResult(1, 1.0, {"source": "sparse"})]
+        assert searcher.fuse_results(dense, sparse, dense_weight=0) == [
+            SearchResult(1, 0.5 / 61, {"source": "sparse"})
+        ]
+
     def test_fuse_single_dense_result(self, searcher):
         """Fuse with only dense result."""
         dense_result = SearchResult(id="d1", score=0.9, payload={"source": "dense"})
@@ -450,5 +468,4 @@ class TestFuseResults:
             limit=10
         )
 
-        # Dense result gets full RRF score, sparse gets 0
-        assert result[0].id == "d1"
+        assert result == [SearchResult("d1", 1.0 / 61, {})]
