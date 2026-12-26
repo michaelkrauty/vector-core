@@ -99,6 +99,10 @@ class EmbeddingMigrationError(RuntimeError):
     """An index cannot safely be bound to the requested embedding space."""
 
 
+class _MissingAliasError(EmbeddingMigrationError):
+    """A generation was published, but the alias that should name it is gone."""
+
+
 @dataclass(frozen=True)
 class CollectionGeneration:
     logical_name: str
@@ -213,6 +217,8 @@ class _Manifest:
     superseded: tuple[str, ...]
     copied_sources: int
     total_sources: int
+    # The first publication of an index is recorded, but not yet that its alias exists.
+    alias_pending: bool = False
 
 
 _bindings: WeakKeyDictionary[EmbeddingClient, dict[tuple[str, str], CollectionGeneration]] = (
@@ -287,12 +293,16 @@ async def _active_alias(client: Any, logical_name: str) -> str | None:
 async def active_embedding_collection(storage: QdrantStorage, logical_name: str) -> str | None:
     """Read the discovery pointer, falling back to an untouched legacy collection.
 
-    Raises when a generation may have been published but its pointer is gone,
-    as any legacy collection could be stale and a new index would be empty.
+    Raises when a generation was published but its pointer is gone, as any
+    legacy collection could be stale and a new index would be empty. A first
+    publication counts from its manifest on, before the pointer exists: every
+    writer has left the legacy collection by then, so the generation is current
+    whether its alias change is under way, was interrupted or went unconfirmed.
     """
     client = await storage.get_client()
     if active := await _active_alias(client, logical_name):
         return active
+    pending = None
     for name in await storage.list_collections(prefix="vcgen_"):
         try:
             manifest = _raw_manifest(await storage.get_metadata(name))
@@ -310,11 +320,17 @@ async def active_embedding_collection(storage: QdrantStorage, logical_name: str)
             # It may have been published since the first look.
             if active := await _active_alias(client, logical_name):
                 return active
-            raise EmbeddingMigrationError(
+            if manifest.get("alias_pending") and pending is None:
+                pending = name
+                continue
+            raise _MissingAliasError(
                 f"Alias {_alias_name(logical_name)!r} is missing, but generation {name!r} exists "
                 f"for {logical_name!r}; refusing to use a stale or empty index instead. "
-                "Restore the alias, or delete the generation to start over."
+                "Restore the alias, or delete the generation to start over. If its first "
+                "publication was interrupted, `vector-core-embed migrate` finishes that."
             )
+    if pending is not None:
+        return pending
     return logical_name if await storage.collection_exists(logical_name) else None
 
 
@@ -343,6 +359,7 @@ def _parse_manifest(metadata: dict[str, Any] | None) -> _Manifest | None:
             superseded=tuple(manifest.get("superseded_fingerprints", ())),
             copied_sources=int(manifest.get("copied_sources", 0)),
             total_sources=int(manifest.get("total_sources", 0)),
+            alias_pending=bool(manifest.get("alias_pending")),
         )
     except (KeyError, TypeError, ValueError) as error:
         if schema is None:
@@ -1288,7 +1305,8 @@ async def _publish(
     aliases = await client.get_aliases()
     alias_name = _alias_name(logical_name)
     operations: list[CreateAliasOperation | DeleteAliasOperation] = []
-    if any(alias.alias_name == alias_name for alias in aliases.aliases):
+    first = not any(alias.alias_name == alias_name for alias in aliases.aliases)
+    if not first:
         operations.append(DeleteAliasOperation(delete_alias=DeleteAlias(alias_name=alias_name)))
     operations.append(
         CreateAliasOperation(
@@ -1300,17 +1318,19 @@ async def _publish(
     )
 
     async def commit() -> None:
-        # Fence legacy fallback before sending the swap. A lost response or a
-        # crash after the swap must not leave a first publication unrecorded.
+        # Retire a legacy collection before sending the swap. A lost response or
+        # a crash after the swap must not leave a first publication unrecorded.
+        # Until the alias is confirmed, readers take the generation itself.
         may_have_committed = False
         try:
             if not already_published:
-                await _update_manifest(storage, physical_name, published=True)
+                await _update_manifest(
+                    storage, physical_name, published=True, alias_pending=first
+                )
             may_have_committed = True
-            if await client.update_collection_aliases(change_aliases_operations=operations):
-                return
-            may_have_committed = False
-            raise EmbeddingMigrationError(f"Qdrant rejected alias change for {alias_name!r}")
+            if not await client.update_collection_aliases(change_aliases_operations=operations):
+                may_have_committed = False
+                raise EmbeddingMigrationError(f"Qdrant rejected alias change for {alias_name!r}")
         except Exception as error:
             # Only undo a new fence for an unsent or explicitly rejected swap.
             # An absent alias after a timeout does not prove the request failed.
@@ -1319,12 +1339,97 @@ async def _publish(
                 and error.status_code in (400, 401, 403, 404, 409, 422)
             )
             if not already_published and (not may_have_committed or rejected):
-                await _update_manifest(storage, physical_name, published=False)
+                await _update_manifest(
+                    storage, physical_name, published=False, alias_pending=False
+                )
             raise
+
+        if first or already_published:
+            try:
+                # From here on, a missing alias is a fault.
+                await _update_manifest(storage, physical_name, alias_pending=False)
+            except Exception:
+                # The next writer or migration does it.
+                logger.warning("Could not confirm the alias of %s", physical_name, exc_info=True)
 
     # Cancellation must not release the writer lock before the outcome settles.
     if await _settle(asyncio.create_task(commit())):
         raise asyncio.CancelledError
+
+
+async def _finish_first_publication(
+    storage: QdrantStorage, logical_name: str, text_resolver: TextResolver
+) -> None:
+    """Restore the alias of a first publication that stopped before creating it.
+
+    Earlier versions left the same manifest behind whether the alias was never
+    created or was lost later. Only a generation that still equals the legacy
+    collection it was built from is published; otherwise the alias stays missing.
+    """
+    async with embedding_collection_lock(storage, logical_name):
+        try:
+            await active_embedding_collection(storage, logical_name)
+            return
+        except _MissingAliasError as error:
+            missing = error
+        published = [
+            (name, manifest)
+            for name in await storage.list_collections(prefix="vcgen_")
+            if (raw := _raw_manifest(metadata := await storage.get_metadata(name)))
+            and raw.get("logical_name") == logical_name
+            and raw.get("state") == "ready"
+            and raw.get("published", raw.get("schema") in (None, 1))
+            and (manifest := _parse_manifest(metadata))
+        ]
+        if (
+            len(published) != 1
+            or published[0][1].previous_collection != logical_name
+            or not await storage.collection_exists(logical_name)
+        ):
+            raise missing
+        target, manifest = published[0]
+        generation = CollectionGeneration(logical_name, target, manifest.identity, True)
+        await _verify_generation(storage, generation)
+        try:
+            # Without an embedder this fails at the first difference.
+            stats = await _copy_points(
+                storage,
+                logical_name,
+                generation,
+                None,
+                text_resolver,
+                allow_skip=False,
+                reuse=True,
+                incomplete=await _incomplete_groups(storage, target),
+            )
+        except EmbeddingMigrationError as error:
+            raise missing from error
+        client = await storage.get_client()
+        if (await client.count(target, exact=True)).count != stats.points + 1:
+            raise missing
+        logger.warning("Restoring the missing alias of %s to %s", logical_name, target)
+        await _publish(storage, logical_name, target, already_published=True)
+
+
+async def _migration_source(
+    storage: QdrantStorage, logical_name: str, text_resolver: TextResolver
+) -> str | None:
+    """The active collection, once an interrupted first publication is finished."""
+    try:
+        source = await active_embedding_collection(storage, logical_name)
+    except _MissingAliasError:
+        await _finish_first_publication(storage, logical_name, text_resolver)
+        source = await active_embedding_collection(storage, logical_name)
+    active = _parse_manifest(await storage.get_metadata(source)) if source else None
+    if active is None or not active.alias_pending:
+        return source
+    async with embedding_collection_lock(storage, logical_name):
+        # Whoever held the lock may have finished it, or even replaced the generation.
+        source = await active_embedding_collection(storage, logical_name)
+        active = _parse_manifest(await storage.get_metadata(source)) if source else None
+        if source and active is not None and active.alias_pending:
+            await _publish(storage, logical_name, source, already_published=True)
+    return source
 
 
 async def _copy_indexes(
@@ -1597,7 +1702,9 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
             raise EmbeddingMigrationError(
                 "Embedding collection was superseded; restart the client before further operations"
             )
-        await _verify_generation(storage, bound)
+        verified = await _verify_generation(storage, bound)
+        if verified.alias_pending:
+            await _publish(storage, logical_name, bound.physical_name, already_published=True)
         if payload_indexes:
             await storage.ensure_payload_indexes(bound.physical_name, list(payload_indexes))
         bindings[binding_key] = bound
@@ -1605,6 +1712,8 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
 
     metadata = await storage.get_metadata(source) if source else None
     active = _parse_manifest(metadata)
+    if source and active is not None and active.alias_pending:
+        await _publish(storage, logical_name, source, already_published=True)
     if source and _is_ready(active, identity):
         generation = CollectionGeneration(logical_name, source, identity, False)
         verified = await _verify_generation(storage, generation)
@@ -1674,20 +1783,32 @@ async def ensure_embedding_collection(  # noqa: PLR0912, PLR0915 - one fail-clos
 
 
 async def _find_candidate(
-    storage: QdrantStorage, logical_name: str, source: str | None, identity: EmbeddingIdentity
+    storage: QdrantStorage,
+    logical_name: str,
+    source: str | None,
+    active: _Manifest | None,
+    identity: EmbeddingIdentity,
 ) -> tuple[str, _Manifest] | None:
-    """Find the most complete staged build of this exact migration."""
+    """Find the most complete build of this exact migration.
+
+    A finished build that was never published counts too, whichever version or
+    procedure made it: a process died, or is still at work, just before the alias
+    change. Its epoch is above that of the active generation.
+    """
     best: tuple[str, _Manifest] | None = None
     prefix = _candidate_prefix(logical_name, source, identity)
     for name in await storage.list_collections(prefix=prefix):
         metadata = await storage.get_metadata(name)
-        # Inline builds are never resumed: their builder does not hold the build lock.
-        if not (_raw_manifest(metadata) or {}).get("resumable"):
-            continue
         manifest = _parse_manifest(metadata)
+        if manifest is None:
+            continue
+        if manifest.state == "building":
+            # Inline builds are not resumed: their builder does not hold the build lock.
+            usable = bool((_raw_manifest(metadata) or {}).get("resumable"))
+        else:
+            usable = _is_unpublished(manifest.state, manifest.epoch, active.epoch if active else 0)
         if (
-            manifest is not None
-            and manifest.state == "building"
+            usable
             and manifest.logical_name == logical_name
             and manifest.source == source
             and manifest.identity.matches_document_space(identity)
@@ -1695,6 +1816,39 @@ async def _find_candidate(
         ):
             best = (name, manifest)
     return best
+
+
+def _is_unpublished(state: str | None, epoch: int, active_epoch: int) -> bool:
+    """Whether a finished generation was never active; a cutover raises the epoch."""
+    return state == "ready" and epoch > active_epoch
+
+
+async def _claim_candidate(
+    storage: QdrantStorage,
+    logical_name: str,
+    source: str,
+    active: _Manifest | None,
+    identity: EmbeddingIdentity,
+) -> tuple[str, _Manifest] | None:
+    """Find a build to continue, for a caller that holds the build lock.
+
+    A finished, unpublished one becomes a staged build again. Its builder may be
+    about to publish it under the collection lock, without the build lock; once
+    the collection lock is free, that builder is done or dead.
+    """
+    found = await _find_candidate(storage, logical_name, source, active, identity)
+    if found is None or found[1].state == "building":
+        return found
+    async with embedding_collection_lock(storage, logical_name):
+        if await active_embedding_collection(storage, logical_name) != source:
+            raise EmbeddingMigrationError(
+                f"Collection {source!r} was superseded before the build; start again"
+            )
+        active = _parse_manifest(await storage.get_metadata(source))
+        found = await _find_candidate(storage, logical_name, source, active, identity)
+        if found and found[1].state == "ready":
+            await _update_manifest(storage, found[0], state="building", resumable=True)
+        return found
 
 
 async def _survey_sources(
@@ -1771,7 +1925,9 @@ async def plan_embedding_migration(
     elif source:
         counts["total_sources"] = await _count_sources(await storage.get_client(), source)
     candidate = (
-        await _find_candidate(storage, logical_name, source, identity) if needs_migration else None
+        await _find_candidate(storage, logical_name, source, active, identity)
+        if needs_migration
+        else None
     )
     plan = MigrationPlan(
         logical_name=logical_name,
@@ -1840,7 +1996,7 @@ async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cu
     resolve = text_resolver or resolve_shared_embedding_text
     async with _build_lock(storage, logical_name):
         identity = await embedder.resolve_identity()
-        source = await active_embedding_collection(storage, logical_name)
+        source = await _migration_source(storage, logical_name, resolve)
         if source is None:
             raise EmbeddingMigrationError(f"No active collection found for {logical_name!r}")
         metadata = await storage.get_metadata(source)
@@ -1860,7 +2016,11 @@ async def run_embedding_migration(  # noqa: PLR0915 - one build, catch-up and cu
             return MigrationResult(
                 logical_name, source, source, identity, "unchanged", active.epoch
             )
-        found = await _find_candidate(storage, logical_name, source, identity) if resume else None
+        found = (
+            await _claim_candidate(storage, logical_name, source, active, identity)
+            if resume
+            else None
+        )
         total = await _count_sources(client, source)
         if found:
             generation = CollectionGeneration(logical_name, found[0], identity, True)
@@ -2008,6 +2168,8 @@ async def rollback_embedding_migration(
         if source is None or active is None:
             raise EmbeddingMigrationError(f"{logical_name!r} has no generation to roll back from")
         target = target_collection or active.previous_collection
+        if active.alias_pending:
+            await _publish(storage, logical_name, source, already_published=True)
         if target is None:
             raise EmbeddingMigrationError(f"{logical_name!r} has no previous generation")
         if target == source:
@@ -2178,6 +2340,8 @@ async def prune_embedding_generations(
     Keeps aliased generations, the ``keep_retained`` newest ready ones of each
     index, any index without an active generation, and any whose collection
     lock is held. The generation the active one replaced counts as newest.
+    A finished build that was never published counts as building, since a
+    migration resumes it.
     """
     if keep_retained < 0:
         raise ValueError("keep_retained must be non-negative")
@@ -2215,11 +2379,16 @@ async def _prunable(
     # Keep every pin seen on either side of the inventory scan.
     aliased = set(aliases.values()) | {name for _, name in observed}
     unused = [info for info in generations if info.collection not in aliased]
-    ready = [info for info in unused if info.state == "ready"]
+    building = [
+        info
+        for info in unused
+        if info.state == "building" or _is_unpublished(info.state, info.epoch, active.epoch)
+    ]
+    ready = [info for info in unused if info.state == "ready" and info not in building]
     ready.sort(key=lambda info: info.collection != active.previous_collection)
     removable = ready[keep_retained:]
     if include_building:
-        removable += [info for info in unused if info.state == "building"]
+        removable += building
     return removable
 
 

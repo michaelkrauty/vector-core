@@ -347,6 +347,8 @@ async def _make_plan(
         )
     finally:
         plan_logger.disabled = False
+    if plan.source_collection is None:
+        raise UsageError(f"no collection named {name!r}")
     if plan.reverts_superseded:
         _warn(
             f"WARNING: {plan.logical_name!r} has already moved on from this embedding model. "
@@ -434,10 +436,20 @@ def _emit_result(args: argparse.Namespace, result: backend.MigrationResult) -> N
 
 
 async def migrate(args: argparse.Namespace) -> int:
+    from vector_core.storage.embedding_migration import (  # noqa: PLC0415
+        _finish_first_publication,
+        _MissingAliasError,
+        resolve_shared_embedding_text,
+    )
+
     async with _open_storage(args) as storage, _open_embedder(args) as embedder:
-        plan = await _make_plan(storage, args.logical_name, embedder)
-        if plan.source_collection is None:
-            raise UsageError(f"no collection named {args.logical_name!r}")
+        try:
+            plan = await _make_plan(storage, args.logical_name, embedder)
+        except _MissingAliasError:
+            await _finish_first_publication(
+                storage, args.logical_name, resolve_shared_embedding_text
+            )
+            plan = await _make_plan(storage, args.logical_name, embedder)
         if plan.reverts_superseded and not args.allow_rollback:
             raise UsageError("refusing to migrate back to a superseded embedding model")
         result = await backend.run_embedding_migration(
@@ -457,10 +469,27 @@ async def migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _refuse_repeated_rollback(storage: backend.QdrantStorage, name: str) -> None:
+    """Keep a retry, after a result that never arrived, from undoing the rollback."""
+    generations = {
+        info.collection: info for info in await backend.list_embedding_generations(storage, name)
+    }
+    active = next((info for info in generations.values() if info.active), None)
+    replaced = generations.get(active.previous_collection or "") if active else None
+    # Only a rollback puts a generation back in place of one that was built from it.
+    if active and replaced and replaced.source_collection == active.collection:
+        raise UsageError(
+            f"{name!r} was already rolled back to {active.collection!r}; "
+            f"to return to the newer generation, pass --target {replaced.collection}"
+        )
+
+
 async def rollback(args: argparse.Namespace) -> int:
     from vector_core.storage.embedding_migration import _EmbedderRequiredError  # noqa: PLC0415
 
     async with _open_storage(args) as storage:
+        if args.target is None:
+            await _refuse_repeated_rollback(storage, args.logical_name)
         if args.profile is not None or args.service is not None:
             async with _open_embedder(args) as embedder:
                 result = await backend.rollback_embedding_migration(
