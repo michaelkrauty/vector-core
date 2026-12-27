@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.0.2] - 2026-12-26
+
+Embedding fingerprints, stored generations and cache keys are unchanged. No reindex is required. A migration interrupted under 2.0.0 or 2.0.1 can be continued with this release.
+
+### Changed
+
+- `vector-core-embed rollback` needs `--target` if the active generation already came from a rollback, so repeating the command after an interruption no longer undoes it. The library call is unchanged.
+- `vector-core-embed prune` keeps finished builds that were never published unless `--include-building` is given.
+- `vector-core-embed plan` exits with 2 for a collection that does not exist, like `migrate`.
+
+### Fixed
+
+- A process killed while it publishes an index for the first time no longer leaves the index unusable, and searches no longer fail during a healthy first publication. For an index that held data before its first migration, `migrate` repairs what such a crash left behind under 2.0.1.
+- `migrate` continues a finished build whose publication was interrupted. Earlier releases discarded it and embedded everything again.
+- With a global concurrency limit, a document request waits for a free slot up to its whole retry budget. Under 2.0.1 it could fail after one request timeout and abort a healthy migration. Requests of one client are served in order.
+
 ## [2.0.1] - 2026-12-26
 
 Embedding fingerprints, stored generations and cache keys are unchanged. No reindex is required.
