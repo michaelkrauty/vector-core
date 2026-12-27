@@ -885,6 +885,7 @@ class TestClientCreation:
                 url="http://localhost:6333",
                 api_key="test_key",
                 timeout=settings.qdrant_operation_timeout,
+                check_compatibility=False,
             )
 
 
