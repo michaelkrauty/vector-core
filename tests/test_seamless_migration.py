@@ -1101,6 +1101,17 @@ async def test_rollback_rejects_unusable_targets(storage):
 # --- Inventory ---
 
 
+async def test_filtered_inventory_counts_only_requested_generations(storage, monkeypatch):
+    generation = await ensure_embedding_collection(storage, "corpus", embedder(), text)
+    await ensure_embedding_collection(storage, "other", embedder(), text)
+    client = await storage.get_client()
+    count = AsyncMock(wraps=client.count)
+    monkeypatch.setattr(client, "count", count)
+    (info,) = await list_embedding_generations(storage, "corpus")
+    assert info.collection == generation.physical_name
+    count.assert_awaited_once_with(info.collection, exact=True)
+
+
 async def test_list_and_prune_generations(storage):
     first, second = await migrate_twice(storage)
     third = (

@@ -167,6 +167,9 @@ class QdrantStorage:
             url=self.url,
             api_key=self.api_key,
             timeout=self.timeout,
+            # The optional version probe makes a synchronous HTTP request outside
+            # our transport timeout. We supply vectors, never server-side inference.
+            check_compatibility=False,
         )
 
     async def _get_client(self) -> AsyncQdrantClient:

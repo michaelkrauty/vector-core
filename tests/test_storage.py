@@ -83,6 +83,7 @@ class TestClientTransportTimeout:
             await storage._get_client()
 
         assert mock_cls.call_args.kwargs["timeout"] == 42
+        assert mock_cls.call_args.kwargs["check_compatibility"] is False
 
     @pytest.mark.asyncio
     async def test_reconnect_applies_timeout(self):
@@ -98,6 +99,7 @@ class TestClientTransportTimeout:
             await storage._reconnect()
 
         assert mock_cls.call_args.kwargs["timeout"] == 42
+        assert mock_cls.call_args.kwargs["check_compatibility"] is False
 
     def test_timeout_is_honoured_by_qdrant_client(self):
         """The value survives into the real client rather than being ignored.
@@ -883,6 +885,7 @@ class TestClientCreation:
                 url="http://localhost:6333",
                 api_key="test_key",
                 timeout=settings.qdrant_operation_timeout,
+                check_compatibility=False,
             )
 
 

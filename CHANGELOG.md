@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.3] - 2026-12-26
+
+### Changed
+
+- Opening a Qdrant client skips the synchronous server version probe and its compatibility warning. This saves one HTTP request per client.
+- Generation listings for a specific collection no longer count points in unrelated collections. Embedding fingerprints and stored indexes are unchanged.
+
 ## [2.0.2] - 2026-12-26
 
 Embedding fingerprints, stored generations and cache keys are unchanged. No reindex is required. A migration interrupted under 2.0.0 or 2.0.1 can be continued with this release.

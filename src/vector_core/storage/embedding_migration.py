@@ -2271,17 +2271,17 @@ async def _generation_inventory(
     for name in await storage.list_collections(prefix="vcgen_"):
         try:
             metadata = await storage.get_metadata(name)
+            raw = _raw_manifest(metadata)
+            if raw is None or not isinstance(raw.get("logical_name"), str):
+                continue
+            owner = raw["logical_name"]
+            if logical_name is not None and owner != logical_name:
+                continue
             points = (await client.count(name, exact=True)).count
         except Exception as error:
             if _is_not_found(error):  # Deleted since it was listed.
                 continue
             raise
-        raw = _raw_manifest(metadata)
-        if raw is None or not isinstance(raw.get("logical_name"), str):
-            continue
-        owner = raw["logical_name"]
-        if logical_name is not None and owner != logical_name:
-            continue
         try:
             manifest = _parse_manifest(metadata)
         except EmbeddingMigrationError:
