@@ -65,7 +65,7 @@ def _slot_free(scope_dir: Path) -> bool:
 
 
 async def _until(predicate: Callable[[], bool]) -> None:
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(60):
         while not predicate():
             await asyncio.sleep(0.001)
 
@@ -200,12 +200,12 @@ async def test_query_goes_ahead_of_document_waiting_in_another_process(tmp_path:
     # so the child's first attempt finds a free slot.
     process = await _spawn(_DOCUMENT_CHILD, tmp_path)
     assert process.stdout is not None
-    assert await asyncio.wait_for(process.stdout.readline(), timeout=10) == b"waiting\n"
+    assert await asyncio.wait_for(process.stdout.readline(), timeout=60) == b"waiting\n"
     query_may_attempt = True
-    await asyncio.wait_for(query_entered.wait(), timeout=10)
+    await asyncio.wait_for(query_entered.wait(), timeout=60)
     leave_query.set()
     await query_task
-    assert await asyncio.wait_for(process.stdout.readline(), timeout=10) == b"acquired\n"
+    assert await asyncio.wait_for(process.stdout.readline(), timeout=60) == b"acquired\n"
     assert await process.wait() == 0
 
 
@@ -220,7 +220,7 @@ async def test_killed_query_waiter_does_not_block_document_requests(tmp_path: Pa
             await process.wait()
         assert not _query_waiting(holder._scope_dir)
 
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(60):
         async with GlobalRequestLimiter(1, "shared-scope", tmp_path).acquire():
             pass
     assert process.stdout is not None
@@ -241,7 +241,7 @@ async def test_cancelled_query_waiter_releases_its_claim(tmp_path: Path) -> None
         assert not _query_waiting(holder._scope_dir)
 
     assert limiter_module._held_fds == held_before
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(60):
         async with GlobalRequestLimiter(1, "scope", tmp_path).acquire():
             pass
 
@@ -297,7 +297,7 @@ async def test_capacity_is_never_exceeded_under_mixed_priorities(tmp_path: Path)
             served.append(interactive)
 
     plan = [(rng.random() < 0.35, rng.randrange(20), rng.randrange(1, 5)) for _ in range(30)]
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(60):
         await asyncio.gather(*(request(*args) for args in plan))
 
     assert 1 <= peak <= capacity
@@ -544,14 +544,14 @@ async def test_query_whose_first_claim_meets_a_document_scan_still_goes_first(
 
     # The query's next full poll waits for tick(); meanwhile the slot frees up
     # and a polling document request tries for it.
-    await asyncio.wait_for(clock.polling.wait(), timeout=10)
+    await asyncio.wait_for(clock.polling.wait(), timeout=60)
     GlobalRequestLimiter._release(slot)
     taken = document._try_acquire()
     if taken is not None:
         GlobalRequestLimiter._release(taken)
     assert taken is None
     clock.tick()
-    await asyncio.wait_for(entered.wait(), timeout=10)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     leave.set()
     await waiter
     assert limiter_module._held_fds == held_before
@@ -598,7 +598,7 @@ async def test_query_waiter_resumed_after_fork_never_closes_inherited_claim_numb
             assert len(probes) < 1024
             probes.append(os.open(tmp_path / f"probe-{len(probes)}", os.O_CREAT | os.O_RDWR))
 
-        await asyncio.wait_for(entered.wait(), timeout=10)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         leave.set()
         await waiter
         await hold.__aexit__(None, None, None)

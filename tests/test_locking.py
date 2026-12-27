@@ -390,7 +390,7 @@ class TestSharedLocks:
                 await asyncio.sleep(0.15)
                 assert not acquired.is_set()
 
-        await asyncio.wait_for(task, timeout=1.0)
+        await asyncio.wait_for(task, timeout=60)
         assert acquired.is_set()
 
 

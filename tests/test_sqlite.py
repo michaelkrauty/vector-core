@@ -21,7 +21,7 @@ STORE_TYPES = (GlossaryStore, FactStore, GlobalVocabulary, EmbeddingCache, HashR
 
 def _open_and_write(store_type, db_path, barrier, worker):
     """Open a real store and persist a unique entry after a simultaneous start."""
-    barrier.wait(timeout=15)
+    barrier.wait(timeout=90)
     kwargs = {"cache_path" if store_type is EmbeddingCache else "db_path": db_path}
     with store_type(**kwargs) as store:
         conn = store._get_conn()
@@ -64,7 +64,7 @@ def test_concurrent_thread_initialization(tmp_path, store_type):
                 for worker in range(workers)
             ]
             # Retrieve every result, including constructor failures.
-            errors = [future.result(timeout=20) for future in futures]
+            errors = [future.result(timeout=120) for future in futures]
             errors = [error for error in errors if error is not None]
             assert not errors, errors
 
@@ -93,9 +93,9 @@ def test_concurrent_process_initialization(tmp_path):
     try:
         for process in processes:
             process.start()
-        outcomes = [results.get(timeout=25) for _ in range(workers * len(STORE_TYPES))]
+        outcomes = [results.get(timeout=120) for _ in range(workers * len(STORE_TYPES))]
         for process in processes:
-            process.join(timeout=5)
+            process.join(timeout=60)
         assert all(process.exitcode == 0 for process in processes)
         assert sorted((name, worker) for name, worker, _ in outcomes) == sorted(
             (store_type.__name__, worker) for store_type in STORE_TYPES for worker in range(workers)

@@ -20,11 +20,12 @@ async def test_waiter_polls_at_role_interval(
         raise asyncio.CancelledError
 
     async with limiter.acquire():
+        monkeypatch.setattr(limiter_module, "time", SimpleNamespace(monotonic=lambda: 0.0))
         monkeypatch.setattr(limiter_module.asyncio, "sleep", stop)
         with pytest.raises(asyncio.CancelledError):
             async with limiter.acquire(interactive=interactive):
                 pytest.fail("slot was occupied")
-    assert observed == [pytest.approx(interval, rel=0.2)]
+    assert observed == [interval]
 
 
 async def test_document_request_polls_more_often_the_longer_it_waits(
