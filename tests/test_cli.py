@@ -367,17 +367,24 @@ def test_rollback(harness: Harness, config: Path, capsys: Capture) -> None:
     assert harness.calls["rollback"]["embedder"].model == "model-a"
 
 
+def test_rollback_passes_on_the_target_it_checked(harness: Harness, capsys: Capture) -> None:
+    run(capsys, "rollback", "docs")
+    assert harness.calls["rollback"]["target_collection"] == "src"
+
+
+# vcgen_2 replaced vcgen_1, which a rollback made active again, maybe after another migration.
+@pytest.mark.parametrize("replaced_source", ["vcgen_1", "vcgen_3"])
 def test_repeated_rollback_needs_a_target(
-    harness: Harness, capsys: Capture, monkeypatch: pytest.MonkeyPatch
+    harness: Harness, capsys: Capture, monkeypatch: pytest.MonkeyPatch, replaced_source: str
 ) -> None:
     async def rolled_back(_storage: Any, _name: str | None = None) -> list[GenerationInfo]:
-        # vcgen_2 was built from vcgen_1, which a rollback made active again.
         return [
             GenerationInfo(
                 "vcgen_1", "docs", "ready", True, OLD, 9, 3, "docs", "vcgen_2", 0, 0, None
             ),
             GenerationInfo(
-                "vcgen_2", "docs", "ready", False, NEW, 9, 2, "vcgen_1", "vcgen_1", 0, 0, None
+                *("vcgen_2", "docs", "ready", False, NEW, 9, 2),
+                *(replaced_source, replaced_source, 0, 0, None),
             ),
         ]
 

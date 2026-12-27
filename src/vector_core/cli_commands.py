@@ -469,36 +469,39 @@ async def migrate(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _refuse_repeated_rollback(storage: backend.QdrantStorage, name: str) -> None:
-    """Keep a retry, after a result that never arrived, from undoing the rollback."""
-    generations = {
-        info.collection: info for info in await backend.list_embedding_generations(storage, name)
-    }
-    active = next((info for info in generations.values() if info.active), None)
-    replaced = generations.get(active.previous_collection or "") if active else None
-    # Only a rollback puts a generation back in place of one that was built from it.
-    if active and replaced and replaced.source_collection == active.collection:
+async def _rollback_target(storage: backend.QdrantStorage, name: str) -> str | None:
+    """The generation the active one replaced, unless a rollback made it active.
+
+    A retry, after a result that never arrived, must not undo the rollback. The
+    caller passes the target on, so of two concurrent rollbacks one fails.
+    """
+    generations = await backend.list_embedding_generations(storage, name)
+    active = next((info for info in generations if info.active), None)
+    if active is None or active.previous_collection is None:
+        return None
+    # A migration builds a generation from the one it replaces; a rollback does not.
+    if active.source_collection != active.previous_collection:
         raise UsageError(
             f"{name!r} was already rolled back to {active.collection!r}; "
-            f"to return to the newer generation, pass --target {replaced.collection}"
+            f"to return to the newer generation, pass --target {active.previous_collection}"
         )
+    return active.previous_collection
 
 
 async def rollback(args: argparse.Namespace) -> int:
     from vector_core.storage.embedding_migration import _EmbedderRequiredError  # noqa: PLC0415
 
     async with _open_storage(args) as storage:
-        if args.target is None:
-            await _refuse_repeated_rollback(storage, args.logical_name)
+        target = args.target or await _rollback_target(storage, args.logical_name)
         if args.profile is not None or args.service is not None:
             async with _open_embedder(args) as embedder:
                 result = await backend.rollback_embedding_migration(
-                    storage, args.logical_name, target_collection=args.target, embedder=embedder
+                    storage, args.logical_name, target_collection=target, embedder=embedder
                 )
         else:
             try:
                 result = await backend.rollback_embedding_migration(
-                    storage, args.logical_name, target_collection=args.target, embedder=None
+                    storage, args.logical_name, target_collection=target, embedder=None
                 )
             except backend.EmbeddingMigrationError as error:
                 if isinstance(error, _EmbedderRequiredError) or isinstance(

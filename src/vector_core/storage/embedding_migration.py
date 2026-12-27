@@ -743,6 +743,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     reuse: bool = False,
     incomplete: set[int | str] | None = None,
     live: bool = False,
+    compare_only: bool = False,
     on_window: Callable[[_CopyStats], Awaitable[None]] | None = None,
 ) -> _CopyStats:
     """Embed every source point into a generation.
@@ -752,6 +753,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
     copies of unchanged sources. ``incomplete`` tracks damaged groups across
     passes until their replacements succeed. ``live`` leaves out sources that
     are being replaced or have no readable text, for a later locked pass.
+    ``compare_only`` fails at the first difference and never writes.
     """
     if copy_batch_points is None:
         copy_batch_points = embedder.batch_size * embedder.concurrency if embedder else 1
@@ -866,7 +868,10 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                 and _copy_fits_space(copy, media, generation.identity)
             ):
                 points = await _reusable_points(client, target, record, copy)
-                if points and (record.id not in stale or FRAGMENT_KEY in (copy.payload or {})):
+                if points and (
+                    record.id not in stale
+                    or (FRAGMENT_KEY in (copy.payload or {}) and not compare_only)
+                ):
                     if record.id in stale:
                         # A verified singleton already covers the entire new source.
                         # Only deletion of its former children was interrupted.
@@ -874,6 +879,10 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                     stats.points += points
                     stats.reused += 1
                     continue
+            if compare_only:
+                raise EmbeddingMigrationError(
+                    f"Point {record.id!r} of {target!r} differs from {source!r}"
+                )
             if embedder is None and (media is None or _embeddable(generation.identity, media)):
                 # Raised before writing anything, so a target stays untouched.
                 raise _EmbedderRequiredError(
@@ -1391,7 +1400,6 @@ async def _finish_first_publication(
         generation = CollectionGeneration(logical_name, target, manifest.identity, True)
         await _verify_generation(storage, generation)
         try:
-            # Without an embedder this fails at the first difference.
             stats = await _copy_points(
                 storage,
                 logical_name,
@@ -1401,6 +1409,7 @@ async def _finish_first_publication(
                 allow_skip=False,
                 reuse=True,
                 incomplete=await _incomplete_groups(storage, target),
+                compare_only=True,
             )
         except EmbeddingMigrationError as error:
             raise missing from error

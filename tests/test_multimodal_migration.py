@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import PointStruct, SparseVector
+from qdrant_client.models import DeleteAlias, DeleteAliasOperation, PointStruct, SparseVector
 
 from vector_core import cli, cli_commands
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingModalityError
@@ -410,6 +410,29 @@ async def test_rollback_reembeds_or_keeps_dormant_by_target(storage, isolated):
     points = await records(storage, dormant.target_collection)
     assert_dormant(points[5], sparse=True)
     assert_dormant(points[6], sparse=True)
+
+
+@pytest.mark.parametrize("change", ["changed", "removed"])
+async def test_missing_alias_check_never_overwrites_dormant_media(storage, isolated, change):
+    await seed(storage, isolated)
+    client = embedder("T", image=False)
+    target = (await run_embedding_migration(storage, "corpus", client, text)).target_collection
+    qdrant = await storage.get_client()
+    value = dict((await storage.get_metadata(target) or {})["embedding_generation"])
+    del value["alias_pending"]
+    await qdrant.set_payload(target, {"embedding_generation": value}, points=[0])
+    await qdrant.update_collection_aliases(
+        [DeleteAliasOperation(delete_alias=DeleteAlias(alias_name="corpus__active"))]
+    )
+    if change == "removed":
+        await qdrant.delete(target, points_selector=[2], wait=True)
+    else:
+        newer = {**media_payload(isolated.put(b"newer image")), EMBEDDING_DORMANT_KEY: True}
+        await put(storage, target, PointStruct(id=2, vector={"sparse": SPARSE}, payload=newer))
+    before = await records(storage, target)
+    with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
+        await run_embedding_migration(storage, "corpus", client, text)
+    assert await records(storage, target) == before
 
 
 async def test_failed_rollback_without_embedder_leaves_the_target_untouched(storage, isolated):

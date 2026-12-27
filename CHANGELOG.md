@@ -6,7 +6,7 @@ Embedding fingerprints, stored generations and cache keys are unchanged. No rein
 
 ### Changed
 
-- `vector-core-embed rollback` needs `--target` if the active generation already came from a rollback, so repeating the command after an interruption no longer undoes it. The library call is unchanged.
+- `vector-core-embed rollback` needs `--target` if the active generation already came from a rollback, so repeating the command after an interruption, or running it twice at once, no longer undoes it. The library call is unchanged.
 - `vector-core-embed prune` keeps finished builds that were never published unless `--include-building` is given.
 - `vector-core-embed plan` exits with 2 for a collection that does not exist, like `migrate`.
 
