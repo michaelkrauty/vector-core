@@ -89,7 +89,7 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_DIM` | `0` | Embedding dimensions. `0` = auto-detect at runtime. Common values: 384, 768, 1024, 1536, 4096 |
 | `VECTOR_EMBEDDING_BATCH_SIZE` | `8` | Number of texts per embedding API request |
 | `VECTOR_EMBEDDING_CONCURRENCY` | `2` | Max concurrent embedding API requests |
-| `VECTOR_EMBEDDING_TIMEOUT` | `120` | Seconds allowed for the first request slot, and separately for each complete HTTP attempt |
+| `VECTOR_EMBEDDING_TIMEOUT` | `120` | Seconds allowed for each complete HTTP attempt, and separately for the first request slot, for which document requests wait up to their retry budget if that is longer |
 | `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` | `600` | How long a document request keeps retrying while the backend is unavailable; `0` disables retries |
 | `VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS` | `5` | The same for a query request |
 | `VECTOR_EMBEDDING_MAX_TEXT_CHARS` | `None` | Optional complete formatted input character limit; oversized inputs are rejected |
@@ -136,7 +136,8 @@ made with `role="query"` (or on the one-request embedding identity probe in
 `resolve_identity()`), no document request for that endpoint/model takes a free
 slot. A search therefore waits only for requests already in flight, not behind
 the queued batches of a bulk re-index in another process. In-flight requests are
-never interrupted and the limit is never exceeded. Document requests can be held
+never interrupted and the limit is never exceeded. The document requests of one
+client take slots in the order in which they asked for them. Document requests can be held
 back while queries keep arriving and resume as soon as none is waiting. The
 limiter uses `flock` lock files, so the cache directory must be on a local
 filesystem, and these guarantees hold only while the lock files stay in place:
@@ -249,7 +250,7 @@ All asynchronous and synchronous methods that embed text accept `role="document"
 
 Embedding methods preserve every input character and return exactly one vector per input, or raise an error. They never truncate or implicitly average multiple spans. Formatting profiles do not infer a model's deployed capacity. Configure any character, byte, or token limits explicitly; all include the role prefix. An oversized input raises `EmbeddingInputTooLongError`, a `ValueError`, before it is sent. Backend HTTP 400/422 responses raise `EmbeddingInputRejectedError`, also a `ValueError`, so applications do not mistake rejected input for an outage and silently fall back to sparse search. A backend that is unreachable, times out or answers 429, 502, 503 or 504 is retried until the retry budget of the request's role is spent, then `EmbeddingUnavailableError` is raised. Any other 5xx response is not retried. It raises that error at once for a query, but for a document only if it opens the circuit breaker, since a single one may be about that document. `EmbeddingUnavailableError` is a `CircuitBreakerOpenError`, which a query raises without a request while the backend is known to be down, so one handler covers every outage and can fall back to sparse search. An attempt under way is not cut short, since a backend that loads its model on demand may need longer for the first answer; it may take up to `VECTOR_EMBEDDING_TIMEOUT`. Empty strings are invalid; nonempty whitespace is retained so source spans remain lossless. Consumers should separately validate blank user queries.
 
-Document requests retry for up to ten minutes by default. This budget limits when a retry can start, not the total time of a call. Even with retries off, the first request can wait for a slot and then make one HTTP attempt, each bounded by `VECTOR_EMBEDDING_TIMEOUT`. Pass a shorter `retry_timeout` to a write that someone waits for, or that holds a lock. Every embedding method accepts it, as do `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`:
+Document requests retry for up to ten minutes by default. This budget limits when a retry can start, not the total time of a call. Waiting for a request slot counts toward it, so a busy backend does not fail an indexing run early. Even with retries off, the first request can wait for a slot and then make one HTTP attempt, each bounded by `VECTOR_EMBEDDING_TIMEOUT`. Pass a shorter `retry_timeout` to a write that someone waits for, or that holds a lock. Every embedding method accepts it, as do `FactIndexer.index_fact()` and `GlossaryIndexer.index_entry()`:
 
 ```python
 vector = await client.embed_single("a new note", retry_timeout=10)  # Seconds, for this call only
@@ -376,9 +377,9 @@ vector-core-embed profile use large                      # then restart the serv
 vector-core-embed status                                 # list generations
 ```
 
-The build does not block readers or writers; writers wait only for the final catch-up. An interrupted build resumes on the next `migrate`. Publishing makes running clients of the old model fail closed, so restart them promptly. To prepare ahead of time, use `--build-only` and publish later. An index whose points must be rebuilt by its server's `finalize_candidate` callback must be migrated by that server if `plan` reports missing text.
+The build does not block readers or writers; writers wait only for the final catch-up. An interrupted build resumes on the next `migrate`, even if it had finished and only publishing it was interrupted. Publishing makes running clients of the old model fail closed, so restart them promptly. To prepare ahead of time, use `--build-only` and publish later. An index whose points must be rebuilt by its server's `finalize_candidate` callback must be migrated by that server if `plan` reports missing text.
 
-Before switching the active alias, the writer records that the generation may have been published. If the first switch times out and the alias is missing, reads refuse to fall back to a potentially stale collection. Stop writers, check `status`, and verify which generation should be active before restoring the alias. A confirmed rejection of the switch leaves the previous collection available.
+Before creating the alias of an index for the first time, the writer records the publication in the generation itself. From then on that generation is the active one, so an interruption before the alias exists does no harm: the next write or `migrate` creates it. An alias that goes missing later is a fault, and reads refuse to fall back to a potentially stale collection. Stop writers, check `status`, and verify which generation should be active before restoring the alias. Version 2.0.1 left an index in the same state if its first publication was interrupted; `migrate` finishes that if the generation still equals the original collection. A confirmed rejection of the switch leaves the previous collection available.
 
 ```bash
 vector-core-embed rollback my_collection --profile small  # return to the previous generation
@@ -386,7 +387,9 @@ vector-core-embed prune                                   # dry run; --apply del
 vector-core-embed cache purge --namespace small-v1        # dry run; --apply deletes
 ```
 
-Rollback reuses complete, unchanged fragment groups. Supply a profile if any sources are new or changed, or if a retained group needs its vectors repaired. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration.
+Rollback reuses complete, unchanged fragment groups. Supply a profile if any sources are new or changed, or if a retained group needs its vectors repaired. Returning to a superseded model any other way is refused, so a server with an outdated configuration cannot undo a migration. After a rollback, another `rollback` needs `--target`, so that repeating an interrupted command does not undo it.
+
+`prune` keeps finished builds that were never published, as `migrate` can still publish them; `--include-building` deletes them too.
 
 `plan` and `migrate` warn when sources with damaged fragments, or without recoverable text or a sparse vector, would keep the result from being published. `migrate` embeds as many sources at once as fill every request slot of the backend (batch size times concurrency); `--batch-points` sets another number.
 

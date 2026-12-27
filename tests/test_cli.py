@@ -16,6 +16,7 @@ from vector_core import __version__, cli, embeddings, storage
 from vector_core.embeddings.cache import EmbeddingCache
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.errors import EmbeddingUnavailableError
+from vector_core.storage import embedding_migration
 from vector_core.storage.embedding_migration import (
     EmbeddingMigrationError,
     GenerationInfo,
@@ -23,6 +24,7 @@ from vector_core.storage.embedding_migration import (
     MigrationProgress,
     MigrationResult,
     _EmbedderRequiredError,
+    _MissingAliasError,
 )
 from vector_core.storage.qdrant import QdrantConnectionError
 
@@ -281,6 +283,40 @@ def test_plan(harness: Harness, config: Path, capsys: Capture) -> None:
     assert harness.calls["plan"]["preflight_check"] is False
 
 
+@pytest.mark.parametrize("command", ["plan", "migrate"])
+def test_missing_collection_is_an_input_error(
+    harness: Harness, capsys: Capture, command: str
+) -> None:
+    harness.plan = {"source_collection": None}
+    out, _ = run(capsys, command, "nowhere", "--json", code=2)
+    assert json.loads(out)["error"] == {
+        "code": "invalid_input",
+        "message": "no collection named 'nowhere'",
+    }
+    assert "migrate" not in harness.calls
+
+
+def test_migrate_finishes_an_interrupted_first_publication(
+    harness: Harness, capsys: Capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finished = []
+
+    async def plan(*args: Any, **kwargs: Any) -> Any:
+        if not finished:
+            raise _MissingAliasError("alias is missing")
+        return await harness.run_plan(*args, **kwargs)
+
+    async def finish(_storage: Any, name: str, _resolver: Any) -> None:
+        finished.append(name)
+
+    monkeypatch.setattr(storage, "plan_embedding_migration", plan)
+    monkeypatch.setattr(embedding_migration, "_finish_first_publication", finish)
+    assert "alias is missing" in run(capsys, "plan", "docs", code=1)[1]
+    assert finished == []
+    assert run_json(capsys, "migrate", "docs")["state"] == "published"
+    assert finished == ["docs"]
+
+
 def test_plan_without_preflight_needs_a_dimension(harness: Harness, capsys: Capture) -> None:
     out, _ = run(capsys, "plan", "docs", "--no-preflight", "--json", code=2)
     error = json.loads(out)["error"]
@@ -329,6 +365,37 @@ def test_rollback(harness: Harness, config: Path, capsys: Capture) -> None:
     out, _ = run(capsys, "rollback", "docs", "--profile", "a", "--config", config)
     assert "published src" in out
     assert harness.calls["rollback"]["embedder"].model == "model-a"
+
+
+def test_rollback_passes_on_the_target_it_checked(harness: Harness, capsys: Capture) -> None:
+    run(capsys, "rollback", "docs")
+    assert harness.calls["rollback"]["target_collection"] == "src"
+
+
+# vcgen_2 replaced vcgen_1, which a rollback made active again, maybe after another migration.
+@pytest.mark.parametrize("replaced_source", ["vcgen_1", "vcgen_3"])
+def test_repeated_rollback_needs_a_target(
+    harness: Harness, capsys: Capture, monkeypatch: pytest.MonkeyPatch, replaced_source: str
+) -> None:
+    async def rolled_back(_storage: Any, _name: str | None = None) -> list[GenerationInfo]:
+        return [
+            GenerationInfo(
+                "vcgen_1", "docs", "ready", True, OLD, 9, 3, "docs", "vcgen_2", 0, 0, None
+            ),
+            GenerationInfo(
+                *("vcgen_2", "docs", "ready", False, NEW, 9, 2),
+                *(replaced_source, replaced_source, 0, 0, None),
+            ),
+        ]
+
+    monkeypatch.setattr(storage, "list_embedding_generations", rolled_back)
+    out, _ = run(capsys, "rollback", "docs", "--json", code=2)
+    error = json.loads(out)["error"]
+    assert error["code"] == "invalid_input"
+    assert "--target vcgen_2" in error["message"]
+    assert "rollback" not in harness.calls
+    run(capsys, "rollback", "docs", "--target", "vcgen_2")
+    assert harness.calls["rollback"]["target_collection"] == "vcgen_2"
 
 
 def test_rollback_needs_embedder(harness: Harness, capsys: Capture) -> None:

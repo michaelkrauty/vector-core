@@ -123,6 +123,11 @@ async def set_manifest(storage, collection, value):
     await client.set_payload(collection, {"embedding_generation": value}, points=[0])
 
 
+async def alias_target(storage):
+    aliases = (await (await storage.get_client()).get_aliases()).aliases
+    return next((a.collection_name for a in aliases if a.alias_name == "corpus__active"), None)
+
+
 async def drop_alias(storage):
     client = await storage.get_client()
     await client.update_collection_aliases(
@@ -445,8 +450,77 @@ async def test_lost_alias_after_an_unconfirmed_cutover_never_revives_legacy(
     assert target and target != "corpus"
     await put(storage, target, point(4, "new after cutover", 3))
     await drop_alias(storage)
+    assert await active_embedding_collection(storage, "corpus") == target
+    # The next operation under the lock restores and confirms the alias.
+    async with embedding_collection_lock(storage, "corpus"):
+        await ensure_embedding_collection(storage, "corpus", embedder(), text, lock_held=True)
+    assert await alias_target(storage) == target
+    await drop_alias(storage)
     with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
         await active_embedding_collection(storage, "corpus")
+
+
+@pytest.mark.parametrize("operation", ["ensure", "migrate", "rollback"])
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_first_publication_interrupted_before_its_alias_stays_usable(
+    storage, monkeypatch, legacy, operation
+):
+    if legacy:
+        await seed(storage)
+    client = await storage.get_client()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            client, "update_collection_aliases", AsyncMock(side_effect=TimeoutError("killed"))
+        )
+        with pytest.raises(EmbeddingMigrationError, match="killed"):
+            await ensure_embedding_collection(storage, "corpus", embedder(), text)
+    assert await alias_target(storage) is None
+    target = await active_embedding_collection(storage, "corpus")
+    assert target.startswith("vcgen_")
+    assert len(await contents(storage, target)) == (3 if legacy else 0)
+    # A lock-free reader binds, and what a writer adds is kept.
+    bound = await ensure_embedding_collection(storage, "corpus", embedder(), text)
+    assert bound.physical_name == target
+    await put(storage, target, point(7, "added", 3))
+    if operation == "ensure":
+        async with embedding_collection_lock(storage, "corpus"):
+            await ensure_embedding_collection(storage, "corpus", embedder(), text, lock_held=True)
+    elif operation == "migrate":
+        result = await run_embedding_migration(storage, "corpus", embedder(), text)
+        assert (result.state, result.target_collection) == ("unchanged", target)
+    else:
+        with pytest.raises(EmbeddingMigrationError):
+            await rollback_embedding_migration(storage, "corpus")
+    assert await alias_target(storage) == target
+    assert (await contents(storage, target))[7] == "added"
+    await drop_alias(storage)
+    with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
+        await active_embedding_collection(storage, "corpus")
+
+
+@pytest.mark.parametrize("change", [None, "added", "changed", "removed"])
+async def test_migrate_restores_a_missing_alias_only_of_an_unchanged_copy(storage, change):
+    """v2.0.1 left a ready, published generation without an alias when it was killed."""
+    await seed(storage)
+    target = (await run_embedding_migration(storage, "corpus", embedder(), text)).target_collection
+    value = await manifest(storage, target)
+    del value["alias_pending"]
+    await set_manifest(storage, target, value)
+    await drop_alias(storage)
+    if change == "removed":
+        await remove(storage, target, 2)
+    elif change:
+        await put(storage, target, point(9 if change == "added" else 2, "newer", 3))
+    client = embedder()
+    if change:
+        with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
+            await run_embedding_migration(storage, "corpus", client, text)
+        assert await alias_target(storage) is None
+    else:
+        result = await run_embedding_migration(storage, "corpus", client, text)
+        assert (result.state, result.target_collection) == ("unchanged", target)
+        assert await alias_target(storage) == target
+    client.embed_all.assert_not_awaited()
 
 
 @pytest.mark.parametrize("http_error", [False, True])
@@ -653,6 +727,95 @@ async def test_build_only_then_publish_embeds_once(storage):
     assert 50 in await contents(storage, published.target_collection)
     client.embed_all.assert_not_awaited()
     assert (await run_embedding_migration(storage, "corpus", client, text)).state == "unchanged"
+
+
+async def unpublished_build(storage, monkeypatch, model, *, published):
+    """Leave a finished build as a process killed just before the alias change does."""
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, "_publish", AsyncMock(side_effect=RuntimeError("killed")))
+        with pytest.raises(EmbeddingMigrationError, match="killed"):
+            await run_embedding_migration(storage, "corpus", embedder(model), text)
+    names = [info.collection for info in await list_embedding_generations(storage, "corpus")]
+    for name in names:
+        value = await manifest(storage, name)
+        if value["identity"]["model"] == model:
+            assert value["state"] == "ready" and "resumable" not in value
+            if published:
+                await set_manifest(storage, name, {**value, "published": True})
+            return name
+    raise AssertionError("no candidate")
+
+
+@pytest.mark.parametrize(
+    ("aliased", "published"), [(False, False), (True, False), (True, True)]
+)
+async def test_finished_build_resumes_after_its_publication_was_interrupted(
+    storage, monkeypatch, aliased, published
+):
+    await seed(storage, 4)
+    source = "corpus"
+    if aliased:
+        first = await run_embedding_migration(storage, "corpus", embedder("A"), text)
+        source = first.target_collection
+    target = await unpublished_build(storage, monkeypatch, "B", published=published)
+    # Writers went on with the old generation.
+    assert await active_embedding_collection(storage, "corpus") == source
+    await put(storage, source, point(2, "changed", 3 if aliased else 2))
+    await remove(storage, source, 3)
+    plan = await plan_embedding_migration(storage, "corpus", embedder("B"), text)
+    assert (plan.resumable_collection, plan.resumable_sources) == (target, 4)
+
+    client = embedder("B")
+    result = await run_embedding_migration(storage, "corpus", client, text)
+    assert (result.state, result.target_collection) == ("published", target)
+    assert embedded_texts(client) == ["changed"]
+    assert (result.reused_sources, result.deleted_sources) == (2, 1)
+    expected = {1: "source 1", 2: "changed", 4: "source 4"}
+    assert await contents(storage, target) == expected
+    assert await alias_target(storage) == target
+    # What was active before is no candidate.
+    fresh = await run_embedding_migration(storage, "corpus", embedder("A"), text)
+    assert fresh.target_collection != source and fresh.reused_sources == 0
+
+
+async def test_migration_never_takes_a_build_that_is_being_published(storage, monkeypatch):
+    await seed(storage)
+    await run_embedding_migration(storage, "corpus", embedder("A"), text)
+    client = await storage.get_client()
+    update = client.update_collection_aliases
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def delayed(**kwargs):
+        started.set()
+        await finish.wait()
+        return await update(**kwargs)
+
+    monkeypatch.setattr(client, "update_collection_aliases", delayed)
+    inline = asyncio.create_task(
+        ensure_embedding_collection(storage, "corpus", embedder("B"), text)
+    )
+    await asyncio.wait_for(started.wait(), 30)
+    staged = asyncio.create_task(run_embedding_migration(storage, "corpus", embedder("B"), text))
+    await asyncio.sleep(0.3)
+    assert not staged.done()
+    finish.set()
+    target = (await inline).physical_name
+    with pytest.raises(EmbeddingMigrationError, match="superseded"):
+        await staged
+    assert await active_embedding_collection(storage, "corpus") == target
+    assert (await manifest(storage, target))["state"] == "ready"
+
+
+async def test_prune_keeps_a_finished_unpublished_build(storage, monkeypatch):
+    await seed(storage)
+    old = (await run_embedding_migration(storage, "corpus", embedder("A"), text)).target_collection
+    active = await run_embedding_migration(storage, "corpus", embedder("B"), text)
+    target = await unpublished_build(storage, monkeypatch, "C", published=True)
+    removed = await prune_embedding_generations(storage, keep_retained=0, dry_run=False)
+    assert [info.collection for info in removed] == [old]
+    removed = await prune_embedding_generations(storage, include_building=True, dry_run=False)
+    assert [info.collection for info in removed] == [target]
+    assert await active_embedding_collection(storage, "corpus") == active.target_collection
 
 
 async def test_fresh_build_ignores_candidate(storage):

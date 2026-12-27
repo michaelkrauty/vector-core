@@ -315,6 +315,31 @@ async def test_first_slot_wait_is_bounded_without_blame_on_the_backend(
 
 
 @pytest.mark.parametrize("role", ["query", "document"])
+async def test_only_document_requests_wait_for_a_busy_backend_beyond_the_timeout(
+    role: str, scripted_client: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, requests = scripted_client(
+        [200], timeout=0.02, document_retry_timeout=60, query_retry_timeout=60
+    )
+
+    @asynccontextmanager
+    async def acquire(*, interactive: bool) -> AsyncIterator[None]:
+        free = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.2, free.set)
+        await free.wait()
+        client.timeout = 30
+        yield
+
+    monkeypatch.setattr(client._request_limiter, "acquire", acquire)
+    if role == "query":
+        with pytest.raises(EmbeddingUnavailableError, match="slot"):
+            await client.embed_single("text", role=role)
+    else:
+        await client.embed_single("text", role=role)
+    assert len(requests) == (role == "document")
+
+
+@pytest.mark.parametrize("role", ["query", "document"])
 async def test_attempt_timeout_bounds_the_whole_post_and_keeps_the_batch_intact(
     role: str, scripted_client: Build, clock: Clock
 ) -> None:

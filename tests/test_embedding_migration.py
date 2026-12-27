@@ -419,16 +419,15 @@ async def test_publication_finishes_before_cancellation_releases_operation_lock(
     task.cancel()
     await asyncio.sleep(0.05)
     assert not task.done()
-    # While the swap is in flight, an absent alias cannot distinguish this
-    # first publication from a committed one whose alias has already been lost.
-    with pytest.raises(EmbeddingMigrationError, match="corpus__active"):
-        await active_embedding_collection(storage, "corpus")
+    # Readers do not fail while the swap is in flight: the generation is complete.
+    published = await active_embedding_collection(storage, "corpus")
+    assert published != "corpus"
+    assert len(await records(storage, published)) == 3
     finish.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     target = await active_embedding_collection(storage, "corpus")
-    assert target != "corpus"
-    assert len(await records(storage, target)) == 3
+    assert target == published
     # A later loss of the alias must not silently switch readers back to the legacy source.
     assert (await storage.get_metadata(target))["embedding_generation"]["published"] is True
 

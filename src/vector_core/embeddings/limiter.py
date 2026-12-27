@@ -5,9 +5,11 @@ import fcntl
 import hashlib
 import os
 import threading
+import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 _POLL_INTERVAL = 0.05
 # Someone waits for a query, and few queries wait at a time.
@@ -61,6 +63,10 @@ class GlobalRequestLimiter:
     requests can starve while interactive requests keep arriving, and resume as
     soon as none is waiting.
 
+    Document requests of one limiter wait in line, and only the first in line
+    polls. Between processes the order is only a tendency: a request polls more
+    often the longer it has waited, so it is more likely to find the next free slot.
+
     Every lock lives on an open file description, which the kernel releases
     when its last descriptor closes, so a process that exits or is killed while
     waiting or holding leaves nothing behind. Linux and macOS both give
@@ -82,6 +88,10 @@ class GlobalRequestLimiter:
         scope_hash = hashlib.sha256(scope.encode()).hexdigest()
         self._scope_dir = lock_dir / scope_hash
         self._validate_capacity_manifest()
+        # A client can move between event loops; an asyncio.Lock cannot.
+        self._lines: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            WeakKeyDictionary()
+        )
 
     def _validate_capacity_manifest(self) -> None:
         """Reject conflicting capacities for an existing endpoint/model scope."""
@@ -180,6 +190,9 @@ class GlobalRequestLimiter:
             finally:
                 os.close(fd)
 
+    def _line(self) -> asyncio.Lock:
+        return self._lines.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
     @asynccontextmanager
     async def acquire(self, *, interactive: bool = False) -> AsyncIterator[None]:
         """Hold one slot for the block, waiting without blocking the event loop.
@@ -195,25 +208,30 @@ class GlobalRequestLimiter:
         fd: int | None = None
         claim_fd: int | None = None
         owner_pid = os.getpid()
+        started = time.monotonic()
         try:
-            fd = self._try_acquire(interactive=interactive)
-            while fd is None:
-                if interactive and claim_fd is None:
-                    claim_fd = self._try_claim()
-                # An unregistered query retries almost at once: a document scan
-                # holds the gate only briefly, and the query has no priority
-                # until its claim succeeds.
-                interval = _INTERACTIVE_POLL_INTERVAL if interactive else _POLL_INTERVAL
-                if interactive and claim_fd is None:
-                    interval = _CLAIM_RETRY_INTERVAL
-                await asyncio.sleep(interval)
-                if os.getpid() != owner_pid:
-                    # Resumed in a child forked from this event loop: the
-                    # at-fork hook closed the inherited claim, so forget its
-                    # number and keep waiting as the child's own request.
-                    claim_fd = None
-                    owner_pid = os.getpid()
+            async with nullcontext() if interactive else self._line():
                 fd = self._try_acquire(interactive=interactive)
+                while fd is None:
+                    if interactive and claim_fd is None:
+                        claim_fd = self._try_claim()
+                    # An unregistered query retries almost at once: a document scan
+                    # holds the gate only briefly, and the query has no priority
+                    # until its claim succeeds.
+                    interval = _INTERACTIVE_POLL_INTERVAL
+                    if not interactive:
+                        waited = time.monotonic() - started
+                        interval = max(interval, _POLL_INTERVAL / (1 + waited))
+                    elif claim_fd is None:
+                        interval = _CLAIM_RETRY_INTERVAL
+                    await asyncio.sleep(interval)
+                    if os.getpid() != owner_pid:
+                        # Resumed in a child forked from this event loop: the
+                        # at-fork hook closed the inherited claim, so forget its
+                        # number and keep waiting as the child's own request.
+                        claim_fd = None
+                        owner_pid = os.getpid()
+                    fd = self._try_acquire(interactive=interactive)
             if claim_fd is not None:
                 claim, claim_fd = claim_fd, None
                 self._release(claim)
