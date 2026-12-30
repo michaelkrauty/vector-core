@@ -90,6 +90,7 @@ All settings are configured via environment variables prefixed with `VECTOR_`. M
 | `VECTOR_EMBEDDING_BATCH_SIZE` | `8` | Number of texts per embedding API request |
 | `VECTOR_EMBEDDING_CONCURRENCY` | `2` | Max concurrent embedding API requests |
 | `VECTOR_EMBEDDING_TIMEOUT` | `120` | Seconds allowed for each complete HTTP attempt, and separately for the first request slot, for which document requests wait up to their retry budget if that is longer |
+| `VECTOR_EMBEDDING_DOCUMENT_PRIORITY` | unset | Optional integer `priority` sent with text and multimodal document requests only (profile key `document_priority`). Does not affect cache keys or index identity. |
 | `VECTOR_EMBEDDING_DOCUMENT_RETRY_TIMEOUT_SECONDS` | `600` | How long a document request keeps retrying while the backend is unavailable; `0` disables retries |
 | `VECTOR_EMBEDDING_QUERY_RETRY_TIMEOUT_SECONDS` | `5` | The same for a query request |
 | `VECTOR_EMBEDDING_MAX_TEXT_CHARS` | `None` | Optional complete formatted input character limit; oversized inputs are rejected |

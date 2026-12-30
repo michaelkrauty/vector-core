@@ -413,6 +413,7 @@ class EmbeddingClient:
         self.batch_size = batch_size or cfg.embedding_batch_size
         self.timeout = float(timeout or cfg.embedding_timeout)
         self.concurrency = concurrency or cfg.embedding_concurrency
+        self.document_priority = cfg.embedding_document_priority
         self.document_retry_timeout = finite_number(
             "document_retry_timeout",
             document_retry_timeout
@@ -821,6 +822,8 @@ class EmbeddingClient:
             payload["instruction"] = instruction
         if self.dimensions_param is not None:
             payload["dimensions"] = self.dimensions_param
+        if role == "document" and self.document_priority is not None:
+            payload["priority"] = self.document_priority
         return payload
 
     def _request_batches(
@@ -2053,6 +2056,8 @@ class EmbeddingClient:
             payload["instruction"] = instruction
         if self.dimensions_param is not None:
             payload["dimensions"] = self.dimensions_param
+        if _request_role.get() == "document" and self.document_priority is not None:
+            payload["priority"] = self.document_priority
         if self.max_request_bytes is not None:
             size = len(httpx.Request("POST", self.base_url, json=payload).content)
             if size > self.max_request_bytes:

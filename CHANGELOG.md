@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Qdrant operations now use a small asynchronous REST client. The Qdrant SDK is needed only for development. Existing indexes, resumable migrations and embedding fingerprints are unchanged.
+- Set `VECTOR_EMBEDDING_DOCUMENT_PRIORITY` or `document_priority` in an embedding profile to send an integer priority with document requests. Query requests and cache keys are unchanged.
 
 ## [2.0.3] - 2026-12-26
 

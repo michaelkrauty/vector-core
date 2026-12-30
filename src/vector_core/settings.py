@@ -105,6 +105,7 @@ class VectorCoreSettings(BaseSettings):
     embedding_batch_size: int = 8
     embedding_concurrency: int = 2
     embedding_timeout: int = 120
+    embedding_document_priority: int | None = None
     # How long a request keeps retrying while the backend is unavailable. Indexing
     # and migrations ride out a restart; a query fails while someone still waits.
     embedding_document_retry_timeout_seconds: float = 600.0
@@ -369,6 +370,8 @@ class VectorCoreSettings(BaseSettings):
 class _ProfileSettings(VectorCoreSettings):
     """Validate a proposed profile without inheriting a broken active one or environment."""
 
+    model_config = SettingsConfigDict(defer_build=True)
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -481,6 +484,7 @@ class VectorCoreSettingsMixin:
             "embedding_batch_size",
             "embedding_concurrency",
             "embedding_timeout",
+            "embedding_document_priority",
             "embedding_document_retry_timeout_seconds",
             "embedding_query_retry_timeout_seconds",
             "embedding_max_text_chars",
