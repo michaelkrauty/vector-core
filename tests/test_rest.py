@@ -248,3 +248,23 @@ async def test_request_failures_hide_credentials(monkeypatch):
             await storage.collection_exists("missing")
         for caught in (missing, failure, offline):
             assert "private" not in str(caught.value) and "password" not in str(caught.value)
+
+
+async def test_shard_keys_of_selectors_are_sent(monkeypatch):
+    """The SDK drops them, and changes points in other shards too."""
+    bodies = []
+
+    async def send(self, request, **kwargs):
+        bodies.append(json.loads(request.content))
+        result = {"operation_id": 1, "status": "completed"}
+        return httpx.Response(200, json={"status": "ok", "result": result}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = AsyncQdrantClient(url="http://localhost")
+    for selector in (
+        sdk.PointIdsList(points=[1], shard_key="a"),
+        sdk.FilterSelector(filter=sdk.Filter(must=[]), shard_key="a"),
+    ):
+        await client.delete("items", points_selector=selector)
+        await client.set_payload("items", {"tag": "b"}, points=selector)
+    assert [body["shard_key"] for body in bodies] == ["a"] * 4

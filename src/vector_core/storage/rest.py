@@ -57,9 +57,10 @@ def _points(name: str) -> str:
 def _selector(points: Any) -> dict[str, Any]:
     if isinstance(points, list):
         return {"points": points}
+    shard_key = getattr(points, "shard_key", None)
     if hasattr(points, "points"):
-        return {"points": points.points}
-    return {"filter": getattr(points, "filter", points)}
+        return {"points": points.points, "shard_key": shard_key}
+    return {"filter": getattr(points, "filter", points), "shard_key": shard_key}
 
 
 def _query(query: Any) -> Any:
