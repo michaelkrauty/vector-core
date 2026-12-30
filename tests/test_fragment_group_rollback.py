@@ -26,7 +26,6 @@ from vector_core.storage.embedding_fragments import (
 from vector_core.storage.fragment_recovery import FragmentGroupRecoveryError
 from vector_core.storage.models import (
     PointIdsList,
-    PointsList,
     SparseVector,
     WriteOrdering,
     encode,
@@ -110,7 +109,7 @@ async def replacement(storage, monkeypatch, *, existing=True):
     assert journals() == []
     before = await snapshot(storage)
     new = await group("replacement beta " * 60 + "TAILNEEDLE")
-    budget = max(len(encode(PointsList(points=[point]))) for point in old + new)
+    budget = max(len(encode({"points": [point]})) for point in old + new)
     monkeypatch.setattr(migration, "_MAX_UPSERT_BYTES", budget)
     return old, new, before, budget
 
@@ -118,7 +117,7 @@ async def replacement(storage, monkeypatch, *, existing=True):
 def assert_write(args, kwargs, budget):
     assert kwargs["wait"] is True
     assert kwargs["ordering"] == WriteOrdering.STRONG
-    assert len(encode(PointsList(points=args[1]))) <= budget
+    assert len(encode({"points": args[1]})) <= budget
 
 
 async def assert_new_coverage(storage, new, before):

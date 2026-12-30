@@ -217,8 +217,7 @@ def fragment_child_payload(
 def _existing_global_vectorize(text: str) -> SparseVector:
     """Read existing global indices without registrations or SQLite initialization."""
     if GlobalVocabulary._instance is not None:
-        vector = GlobalVocabulary._instance.vectorize_document(text)
-        return SparseVector(indices=vector.indices, values=vector.values)
+        return GlobalVocabulary._instance.vectorize_document(text)
     counts = Counter(default_tokenize(text))
     if not counts:
         return SparseVector(indices=[], values=[])

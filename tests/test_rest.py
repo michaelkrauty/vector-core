@@ -13,6 +13,7 @@ from vector_core.storage import models
 from vector_core.storage.qdrant import QdrantConnectionError, QdrantStorage
 from vector_core.storage.rest import (
     AsyncQdrantClient,
+    ResourceExhaustedResponse,
     ResponseHandlingException,
     UnexpectedResponse,
 )
@@ -60,6 +61,8 @@ def requests(client, m):
     ):
         yield client.create_payload_index(name, field_name="text", field_schema=schema, wait=True)
     yield client.upsert(name, [point])
+    yield client.upsert(name, sdk.Batch(ids=[1], vectors=[[1.0]]), wait=False)
+    yield client.query_points_groups(name, group_by="tag", query=sdk.NearestQuery(nearest=[1.0]))
     yield client.upsert(name, [point], wait=True, ordering=strong)
     yield client.update_vectors(name, points=[m.PointVectors(id=1, vector=vectors)], wait=True)
     yield client.delete(name, points_selector=condition)
@@ -70,6 +73,7 @@ def requests(client, m):
         name, points_selector=m.PointIdsList(points=[1]), wait=True, ordering=strong
     )
     yield client.set_payload(name, payload={"tag": "a"}, points=condition)
+    yield client.set_payload(name, {"nested": [float("nan"), float("inf"), "NaN"]}, points=[1])
     yield client.set_payload(name, {"tag": "a"}, points=[1], wait=True, ordering=strong)
     yield client.count(name, count_filter=condition, exact=True)
     yield client.facet(name, key="tag", facet_filter=condition, limit=5, exact=True)
@@ -126,7 +130,7 @@ async def test_request_parity(monkeypatch, url):
         return httpx.Response(404, json={"status": {"error": "missing"}}, request=request)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
-    options = {"url": url, "timeout": 42, "api_key": "private"}
+    options = {"url": url, "timeout": 0.2, "api_key": "private"}
     reference = SDK(**options, check_compatibility=False)
     client = AsyncQdrantClient(**options)
     try:
@@ -146,6 +150,81 @@ async def test_request_parity(monkeypatch, url):
     finally:
         await client.close()
         await reference.close()
+
+
+@pytest.mark.parametrize(
+    ("call", "invalid"),
+    [
+        (
+            lambda c: c.upsert("c", []),
+            [
+                None,
+                {},
+                {"status": "error"},
+                {"status": "acknowledged"},
+                {"status": "completed", "operation_id": False},
+            ],
+        ),
+        (lambda c: c.update_collection_aliases([]), [None, False, "false", 1, {}]),
+        (
+            lambda c: c.retrieve("c", [1], with_vectors=True),
+            [
+                [{"id": 1, "vector": vector}]
+                for vector in (
+                    None,
+                    [None],
+                    {"dense": [float("inf")]},
+                    {"sparse": {"indices": [2], "values": [None]}},
+                    {"sparse": {"indices": [2], "values": []}},
+                )
+            ],
+        ),
+        (
+            lambda c: c.query_points("c", [1.0]),
+            [{"points": [{"id": 1, "score": s, "version": 0}]} for s in (None, float("nan"))],
+        ),
+        (lambda c: c.scroll("c"), [{"points": [], "next_page_offset": False}]),
+        (lambda c: c.get_aliases(), [{"aliases": {}}]),
+        (lambda c: c.count("c"), [{"count": "0"}]),
+    ],
+)
+async def test_reject_malformed_results(monkeypatch, call, invalid):
+    async def send(self, request, **kwargs):
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = AsyncQdrantClient("https://example.invalid")
+    try:
+        for result in invalid:
+            response = httpx.Response(200, content=json.dumps({"status": "ok", "result": result}))
+            with pytest.raises(ResponseHandlingException):
+                await call(client)
+    finally:
+        await client.close()
+
+
+async def test_require_confirmed_response(monkeypatch):
+    async def send(self, request, **kwargs):
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = AsyncQdrantClient("https://example.invalid")
+    try:
+        for code, status in [(206, "ok"), (200, {"error": "failed"})]:
+            response = httpx.Response(code, json={"status": status, "result": True})
+            with pytest.raises(UnexpectedResponse if code == 206 else ResponseHandlingException):
+                await client.update_collection_aliases([])
+        response = httpx.Response(429, headers={"Retry-After": "9"})
+        with pytest.raises(ResourceExhaustedResponse) as limited:
+            await client.get_collections()
+        assert limited.value.retry_after_s == 9
+        response = httpx.Response(
+            200, json={"status": "ok", "result": {"operation_id": 0, "status": "acknowledged"}}
+        )
+        result = await client.upsert("c", [], wait=False)
+        assert result.status == sdk.UpdateStatus.ACKNOWLEDGED and result.operation_id == 0
+    finally:
+        await client.close()
 
 
 async def test_request_failures_hide_credentials(monkeypatch):

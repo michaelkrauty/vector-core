@@ -13,7 +13,7 @@ from vector_core.settings import settings
 from vector_core.storage import embedding_migration as migration
 from vector_core.storage.embedding_fragments import source_hash
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text
-from vector_core.storage.models import PointsList, PointStruct, SparseVector, WriteOrdering, encode
+from vector_core.storage.models import PointStruct, SparseVector, WriteOrdering, encode
 from vector_core.storage.qdrant import QdrantStorage
 from vector_core.storage.rest import ResponseHandlingException
 
@@ -58,7 +58,7 @@ async def records(storage, collection):
 
 def rest_body(points):
     # Use Qdrant's actual REST encoder, including its exclude-unset/none behavior.
-    return encode(PointsList(points=points))
+    return encode({"points": points})
 
 
 async def test_two_generations_restore_content_reference_without_domain_resolver(storage):

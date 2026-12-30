@@ -25,7 +25,7 @@ from vector_core.storage.embedding_fragments import (
     upsert_fragment_group,
 )
 from vector_core.storage.embedding_sources import stored_embedding_text
-from vector_core.storage.models import PointsList, PointStruct, SparseVector, WriteOrdering, encode
+from vector_core.storage.models import PointStruct, SparseVector, WriteOrdering, encode
 from vector_core.storage.qdrant import QdrantStorage, generate_point_id
 
 
@@ -278,7 +278,7 @@ async def test_normal_update_uses_byte_bounded_strong_writes_then_retires_only_i
     updated = await fragment_point(
         embedder(), point_id=7, payload={"content": "alpha"}, sparse=sparse, text="alpha"
     )
-    budget = max(len(encode(PointsList(points=[point]))) for point in updated)
+    budget = max(len(encode({"points": [point]})) for point in updated)
     monkeypatch.setattr(migration, "_MAX_UPSERT_BYTES", budget)
     client = await storage.get_client()
     upsert = AsyncMock(wraps=client.upsert)
@@ -298,7 +298,7 @@ async def test_normal_update_uses_byte_bounded_strong_writes_then_retires_only_i
     assert set(deleted) == {point.id for point in old[1:]}
     for call in upsert.await_args_list:
         assert call.kwargs["wait"] is True and call.kwargs["ordering"] == WriteOrdering.STRONG
-        assert len(encode(PointsList(points=call.args[1]))) <= budget
+        assert len(encode({"points": call.args[1]})) <= budget
 
 
 async def test_failed_normal_group_upsert_never_prunes_old_children(resources, monkeypatch):

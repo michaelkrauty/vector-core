@@ -32,9 +32,6 @@ from vector_core.storage.models import (
     WriteOrdering,
     encode,
 )
-from vector_core.storage.models import (
-    SparseVector as QdrantSparseVector,
-)
 from vector_core.storage.rest import AsyncQdrantClient, ResponseHandlingException
 from vector_core.utils.async_helpers import _gather_requests
 
@@ -133,7 +130,7 @@ class QdrantStorage:
         api_key: str | None = None,
         embedding_dim: int | None = None,
         health_check_interval: float = 30.0,
-        timeout: int | None = None,
+        timeout: float | None = None,
     ):
         """
         Initialize Qdrant storage.
@@ -363,17 +360,7 @@ class QdrantStorage:
         """
         client = await self._get_client()
 
-        point = PointStruct(
-            id=point_id,
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
-            payload=payload,
-        )
+        point = self.create_point(point_id, dense_vector, sparse_vector, payload)
 
         await client.upsert(collection, [point])
 
@@ -633,7 +620,7 @@ class QdrantStorage:
             id=0,  # Reserved ID for metadata
             vector={
                 "dense": [0.0] * size,  # Dummy vector
-                "sparse": QdrantSparseVector(indices=[], values=[]),
+                "sparse": SparseVector(indices=[], values=[]),
             },
             payload=payload,
         )
@@ -740,10 +727,7 @@ class QdrantStorage:
 
         response = await client.query_points(
             collection,
-            query=QdrantSparseVector(
-                indices=query_vector.indices,
-                values=query_vector.values,
-            ),
+            query=query_vector,
             using="sparse",
             limit=limit,
             query_filter=query_filter,
@@ -810,13 +794,7 @@ class QdrantStorage:
         """
         return PointStruct(
             id=point_id,
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
+            vector={"dense": dense_vector, "sparse": sparse_vector},
             payload=payload,
         )
 

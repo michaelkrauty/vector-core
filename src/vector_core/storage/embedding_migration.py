@@ -64,7 +64,6 @@ from vector_core.storage.models import (
     MatchValue,
     PayloadField,
     PayloadSchemaType,
-    PointsList,
     PointStruct,
     Range,
     SparseVector,
@@ -1255,7 +1254,7 @@ async def _prepare_copy_payload(payload: dict[str, Any], text_resolver: TextReso
 
 async def _upsert_copy_points(client: Any, collection: str, points: list[PointStruct]) -> None:
     """Bound actual UTF-8 REST bodies, retaining server-confirmed write ordering."""
-    envelope_bytes = len(encode(PointsList(points=[])))
+    envelope_bytes = len(encode({"points": []}))
     batch: list[PointStruct] = []
     batch_bytes = envelope_bytes
     for point in points:

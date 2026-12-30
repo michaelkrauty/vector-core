@@ -10,6 +10,8 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
+from vector_core.embeddings.sparse import SparseVector as SparseVector  # noqa: PLC0414
+
 
 def _default(value: Any) -> Any:
     if is_dataclass(value):
@@ -25,11 +27,26 @@ def _default(value: Any) -> Any:
     raise TypeError(f"Cannot encode {type(value).__name__} as Qdrant JSON")
 
 
+def _clean_payload(item: dict[str, Any]) -> dict[str, Any]:
+    for key in ("payload", "payloads"):
+        if key in item:
+            item[key] = json.loads(json.dumps(item[key]), parse_constant=lambda _: None)
+    return item
+
+
 def encode(value: Any) -> bytes:
     """Omit absent model fields, but preserve nulls inside payload dictionaries."""
-    return json.dumps(
-        value, default=_default, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode()
+    try:
+        return json.dumps(
+            value, default=_default, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode()
+    except ValueError:
+        # The SDK maps nonfinite payload numbers to null. Keep rejecting them in
+        # vectors and filters, without a Python traversal on the normal path.
+        clean = json.loads(json.dumps(value, default=_default), object_hook=_clean_payload)
+        return json.dumps(
+            clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode()
 
 
 class Distance(StrEnum):
@@ -39,6 +56,11 @@ class Distance(StrEnum):
 
 class WriteOrdering(StrEnum):
     STRONG = "strong"
+
+
+class UpdateStatus(StrEnum):
+    COMPLETED = "completed"
+    ACKNOWLEDGED = "acknowledged"
 
 
 class PayloadSchemaType(StrEnum):
@@ -87,12 +109,6 @@ class VectorParams:
 @dataclass
 class SparseVectorParams:
     pass
-
-
-@dataclass
-class SparseVector:
-    indices: list[int]
-    values: list[float]
 
 
 @dataclass
@@ -206,11 +222,6 @@ Condition = FieldCondition | HasIdCondition | HasVectorCondition | IsEmptyCondit
 @dataclass
 class PointIdsList:
     points: list[Any]
-
-
-@dataclass
-class PointsList:
-    points: list[PointStruct]
 
 
 @dataclass

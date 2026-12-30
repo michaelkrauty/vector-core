@@ -20,9 +20,6 @@ from vector_core.storage.models import (
     RrfQuery,
     ScoredPoint,
 )
-from vector_core.storage.models import (
-    SparseVector as QdrantSparseVector,
-)
 from vector_core.storage.qdrant import QdrantStorage
 from vector_core.storage.rest import AsyncQdrantClient
 from vector_core.utils.async_helpers import _gather_requests
@@ -191,8 +188,6 @@ class HybridSearcher:
                 sparse_weight=sparse_weight,
             )
 
-        qdrant_sparse = QdrantSparseVector(indices=sparse_query.indices, values=sparse_query.values)
-
         # Fast path: If one weight is 0, skip that search entirely
         if dense_weight <= 0 < sparse_weight or sparse_weight <= 0 < dense_weight:
             using = "sparse" if sparse_weight > 0 else "dense"
@@ -201,7 +196,7 @@ class HybridSearcher:
                     return await self._server_ranked(
                         client,
                         collection,
-                        query=qdrant_sparse if using == "sparse" else dense_query,
+                        query=sparse_query if using == "sparse" else dense_query,
                         using=using,
                         limit=limit,
                         prefetch_limit=prefetch_limit,
@@ -222,7 +217,7 @@ class HybridSearcher:
                         collection,
                         prefetch=[
                             Prefetch(
-                                query=qdrant_sparse,
+                                query=sparse_query,
                                 using="sparse",
                                 limit=prefetch_limit,
                                 filter=query_filter,
@@ -262,7 +257,7 @@ class HybridSearcher:
                         ),
                         client.query_points(
                             collection,
-                            query=qdrant_sparse,
+                            query=sparse_query,
                             using="sparse",
                             limit=prefetch_limit,
                             query_filter=query_filter,
@@ -297,7 +292,7 @@ class HybridSearcher:
         client: AsyncQdrantClient,
         collection: str,
         *,
-        query: list[float] | QdrantSparseVector | RrfQuery,
+        query: list[float] | SparseVector | RrfQuery,
         limit: int,
         prefetch_limit: int,
         query_filter: Filter | None,
@@ -388,11 +383,7 @@ class HybridSearcher:
         weights = []
         for query, using, weight in (
             (dense_query, "dense", dense_weight),
-            (
-                QdrantSparseVector(indices=sparse_query.indices, values=sparse_query.values),
-                "sparse",
-                sparse_weight,
-            ),
+            (sparse_query, "sparse", sparse_weight),
         ):
             if weight <= 0:
                 continue
