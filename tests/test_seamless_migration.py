@@ -10,8 +10,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     CreateAlias,
     CreateAliasOperation,
@@ -21,6 +19,7 @@ from qdrant_client.models import (
     SparseVector,
 )
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
 from vector_core.settings import (
     VectorCoreSettings,
@@ -42,6 +41,7 @@ from vector_core.storage.embedding_migration import (
     run_embedding_migration,
 )
 from vector_core.storage.qdrant import QdrantStorage
+from vector_core.storage.rest import UnexpectedResponse
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     monkeypatch.setattr(settings, "embedding_auto_migrate", "always")
     result = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    result._client = AsyncQdrantClient(location=":memory:")
+    result._client = MemoryClient()
     yield result
     await result.close()
 

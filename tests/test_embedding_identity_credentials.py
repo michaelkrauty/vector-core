@@ -10,8 +10,8 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingInputRejectedError
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.errors import CircuitBreakerOpenError, EmbeddingServiceError
@@ -140,7 +140,7 @@ async def test_manifest_is_sanitized_without_changing_http_auth(
         return None
 
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=3)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     embedder = EmbeddingClient(
         base_url=base_url, model="model", dim=3, cache_namespace="revision", global_concurrency=0
     )

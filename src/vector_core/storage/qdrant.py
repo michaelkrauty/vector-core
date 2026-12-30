@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
+
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.errors import public_url
+from vector_core.settings import settings
+from vector_core.storage.models import (
     Condition,
     Distance,
     FieldCondition,
@@ -27,14 +30,9 @@ from qdrant_client.models import (
     SparseVectorParams,
     VectorParams,
     WriteOrdering,
+    encode,
 )
-from qdrant_client.models import (
-    SparseVector as QdrantSparseVector,
-)
-
-from vector_core.embeddings.sparse import SparseVector
-from vector_core.errors import public_url
-from vector_core.settings import settings
+from vector_core.storage.rest import AsyncQdrantClient, ResponseHandlingException
 from vector_core.utils.async_helpers import _gather_requests
 
 logger = logging.getLogger(__name__)
@@ -108,7 +106,7 @@ def generate_point_id(key: str) -> str:
 def sparse_indices(record: Record) -> list[int] | None:
     """The indices of a record's sparse vector, or None if it has none or was read without it."""
     vector = record.vector.get("sparse") if isinstance(record.vector, dict) else None
-    return vector.indices if isinstance(vector, QdrantSparseVector) else None
+    return getattr(vector, "indices", None)
 
 
 class QdrantStorage:
@@ -132,7 +130,7 @@ class QdrantStorage:
         api_key: str | None = None,
         embedding_dim: int | None = None,
         health_check_interval: float = 30.0,
-        timeout: int | None = None,
+        timeout: float | None = None,
     ):
         """
         Initialize Qdrant storage.
@@ -167,9 +165,6 @@ class QdrantStorage:
             url=self.url,
             api_key=self.api_key,
             timeout=self.timeout,
-            # The optional version probe makes a synchronous HTTP request outside
-            # our transport timeout. We supply vectors, never server-side inference.
-            check_compatibility=False,
         )
 
     async def _get_client(self) -> AsyncQdrantClient:
@@ -279,16 +274,15 @@ class QdrantStorage:
         try:
             collections = await client.get_collections()
             return any(c.name == name for c in collections.collections)
-        except httpx.ConnectError as e:
+        except (httpx.ConnectError, ResponseHandlingException) as error:
+            if isinstance(error, ResponseHandlingException) and not isinstance(
+                error.source, (httpx.ConnectError, httpx.ConnectTimeout)
+            ):
+                raise
             url = public_url(self.url)
             raise QdrantConnectionError(
-                f"Cannot connect to Qdrant at {url}. Ensure Qdrant is running. Error: {e}"
-            ) from e
-        except Exception as e:
-            if "connect" in str(e).lower() or "refused" in str(e).lower():
-                url = public_url(self.url)
-                raise QdrantConnectionError(f"Qdrant connection failed at {url}: {e}") from e
-            raise
+                f"Cannot connect to Qdrant at {url}. Ensure Qdrant is running."
+            ) from error
 
     async def create_collection(
         self,
@@ -366,17 +360,7 @@ class QdrantStorage:
         """
         client = await self._get_client()
 
-        point = PointStruct(
-            id=point_id,
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
-            payload=payload,
-        )
+        point = self.create_point(point_id, dense_vector, sparse_vector, payload)
 
         await client.upsert(collection, [point])
 
@@ -628,14 +612,15 @@ class QdrantStorage:
         info = await client.get_collection(collection)
         vectors = info.config.params.vectors
         dense = vectors.get("dense") if isinstance(vectors, dict) else None
-        if not isinstance(dense, VectorParams) or dense.size <= 0:
+        size = getattr(dense, "size", None)
+        if not isinstance(size, int) or size <= 0:
             raise RuntimeError(f"Collection {collection!r} has no valid named dense vector schema")
 
         point = PointStruct(
             id=0,  # Reserved ID for metadata
             vector={
-                "dense": [0.0] * dense.size,  # Dummy vector
-                "sparse": QdrantSparseVector(indices=[], values=[]),
+                "dense": [0.0] * size,  # Dummy vector
+                "sparse": SparseVector(indices=[], values=[]),
             },
             payload=payload,
         )
@@ -742,10 +727,7 @@ class QdrantStorage:
 
         response = await client.query_points(
             collection,
-            query=QdrantSparseVector(
-                indices=query_vector.indices,
-                values=query_vector.values,
-            ),
+            query=query_vector,
             using="sparse",
             limit=limit,
             query_filter=query_filter,
@@ -812,13 +794,7 @@ class QdrantStorage:
         """
         return PointStruct(
             id=point_id,
-            vector={
-                "dense": dense_vector,
-                "sparse": QdrantSparseVector(
-                    indices=sparse_vector.indices,
-                    values=sparse_vector.values,
-                ),
-            },
+            vector={"dense": dense_vector, "sparse": sparse_vector},
             payload=payload,
         )
 
@@ -855,7 +831,9 @@ class QdrantStorage:
         existing = (await client.get_collection(collection)).payload_schema
         for field_name, schema in indexes:
             info = existing.get(field_name)
-            if info is not None and (info.params or info.data_type) == schema:
+            if info is not None and json.loads(encode(info.params or info.data_type)) == json.loads(
+                encode(schema)
+            ):
                 continue
             await client.create_payload_index(
                 collection_name=collection,

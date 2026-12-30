@@ -1,5 +1,6 @@
 """Integration tests for QdrantStorage with real Qdrant."""
 
+import asyncio
 import socket
 from uuid import uuid4
 
@@ -49,6 +50,11 @@ async def test_server_ties_are_ordered_before_truncation(qdrant_storage, test_co
 @requires_qdrant
 class TestQdrantStorageConnection:
     """Tests for Qdrant connection handling."""
+
+    def test_reuse_and_close_after_loop_exit(self, qdrant_storage):
+        asyncio.run(qdrant_storage.list_collections())
+        asyncio.run(qdrant_storage.list_collections())
+        asyncio.run(qdrant_storage.close())
 
     async def test_connection(self, qdrant_storage):
         """Can connect to Qdrant."""

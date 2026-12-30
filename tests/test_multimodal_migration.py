@@ -8,9 +8,9 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import DeleteAlias, DeleteAliasOperation, PointStruct, SparseVector
 
+from tests.memory import MemoryClient
 from vector_core import cli, cli_commands
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingModalityError
 from vector_core.embeddings.identity import EmbeddingIdentity
@@ -47,7 +47,7 @@ SPARSE = SparseVector(indices=[1, 2], values=[0.5, 0.25])
 
 def new_storage() -> QdrantStorage:
     result = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    result._client = AsyncQdrantClient(location=":memory:")
+    result._client = MemoryClient()
     return result
 
 

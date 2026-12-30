@@ -6,11 +6,9 @@ vectors, used by the indexers of notes, documents and code.
 
 from typing import Any
 
-from qdrant_client.models import PointStruct
-from qdrant_client.models import SparseVector as QdrantSparseVector
-
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage import generate_point_id
+from vector_core.storage.models import PointStruct
 
 
 def create_hybrid_point(
@@ -37,13 +35,7 @@ def create_hybrid_point(
     """
     return PointStruct(
         id=point_id,
-        vector={
-            "dense": dense_vector,
-            "sparse": QdrantSparseVector(
-                indices=sparse_vector.indices,
-                values=sparse_vector.values,
-            ),
-        },
+        vector={"dense": dense_vector, "sparse": sparse_vector},
         payload=payload,
     )
 
@@ -74,17 +66,6 @@ def create_hybrid_point_with_key(
     return create_hybrid_point(point_id, dense_vector, sparse_vector, payload)
 
 
-def sparse_to_qdrant(sparse: SparseVector) -> QdrantSparseVector:
-    """
-    Convert vector-core SparseVector to Qdrant's SparseVector format.
-
-    Args:
-        sparse: SparseVector from GlobalVocabulary
-
-    Returns:
-        QdrantSparseVector for use in PointStruct
-    """
-    return QdrantSparseVector(
-        indices=sparse.indices,
-        values=sparse.values,
-    )
+def sparse_to_qdrant(sparse: SparseVector) -> SparseVector:
+    """Compatibility helper: sparse vectors already use Qdrant's format."""
+    return sparse

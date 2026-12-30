@@ -15,12 +15,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from qdrant_client.models import (
-    FieldCondition,
-    MatchValue,
-    PayloadSchemaType,
-)
-
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.errors import CircuitBreakerOpenError, EmbeddingServiceError
@@ -41,6 +35,11 @@ from vector_core.storage.embedding_migration import (
 )
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text
 from vector_core.storage.fragment_recovery import FragmentGroupRecoveryError
+from vector_core.storage.models import (
+    FieldCondition,
+    MatchValue,
+    PayloadSchemaType,
+)
 from vector_core.storage.qdrant import (
     QdrantConnectionError,
     QdrantStorage,

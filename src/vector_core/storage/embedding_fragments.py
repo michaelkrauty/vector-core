@@ -11,7 +11,14 @@ from contextlib import closing
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
 
-from qdrant_client.models import (
+from vector_core.embeddings.client import given
+from vector_core.embeddings.global_vocab import GlobalVocabulary, average_document_length
+from vector_core.embeddings.sparse import bm25_weight
+from vector_core.embeddings.tokenization import default_tokenize
+from vector_core.settings import settings
+from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.fragment_recovery import replace_fragment_group
+from vector_core.storage.models import (
     FieldCondition,
     Filter,
     MatchValue,
@@ -20,14 +27,6 @@ from qdrant_client.models import (
     Record,
     SparseVector,
 )
-
-from vector_core.embeddings.client import given
-from vector_core.embeddings.global_vocab import GlobalVocabulary, average_document_length
-from vector_core.embeddings.sparse import bm25_weight
-from vector_core.embeddings.tokenization import default_tokenize
-from vector_core.settings import settings
-from vector_core.storage.embedding_sources import stored_embedding_text
-from vector_core.storage.fragment_recovery import replace_fragment_group
 
 if TYPE_CHECKING:
     from vector_core.embeddings.client import EmbeddingClient, EmbeddingSpan
@@ -43,7 +42,7 @@ def _qdrant_sparse(vector: Any) -> SparseVector:
     if isinstance(vector, SparseVector):
         return vector
     if isinstance(vector, dict):
-        return SparseVector.model_validate(vector)
+        return SparseVector(**vector)
     return SparseVector(indices=vector.indices, values=vector.values)
 
 
@@ -218,8 +217,7 @@ def fragment_child_payload(
 def _existing_global_vectorize(text: str) -> SparseVector:
     """Read existing global indices without registrations or SQLite initialization."""
     if GlobalVocabulary._instance is not None:
-        vector = GlobalVocabulary._instance.vectorize_document(text)
-        return SparseVector(indices=vector.indices, values=vector.values)
+        return GlobalVocabulary._instance.vectorize_document(text)
     counts = Counter(default_tokenize(text))
     if not counts:
         return SparseVector(indices=[], values=[])
@@ -362,7 +360,7 @@ async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any
             "index": 0,
             "count": 1,
         }
-        points = [points[0].model_copy(update={"payload": payload})]
+        points = [PointStruct(id=points[0].id, vector=points[0].vector, payload=payload)]
     check_fragment_group(points)
     parent_id = str(points[0].id) if isinstance(points[0].id, UUID) else points[0].id
     client = await storage.get_client()
@@ -388,12 +386,8 @@ async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any
                     or (existing_marker["parent_id"] != parent_id)
                 ):
                     raise ValueError("Derived fragment ID collides with an existing source")
-            previous[record.id] = PointStruct.model_validate(
-                {
-                    "id": record.id,
-                    "payload": record.payload or {},
-                    "vector": record.vector,
-                }
+            previous[record.id] = PointStruct(
+                id=record.id, payload=record.payload or {}, vector=record.vector
             )
     stale_filter = Filter(
         must=[
@@ -413,12 +407,8 @@ async def upsert_fragment_group(  # noqa: PLR0912, PLR0915 - validate before any
             with_vectors=True,
         )
         for record in records:
-            previous[record.id] = PointStruct.model_validate(
-                {
-                    "id": record.id,
-                    "payload": record.payload or {},
-                    "vector": record.vector,
-                }
+            previous[record.id] = PointStruct(
+                id=record.id, payload=record.payload or {}, vector=record.vector
             )
         if offset is None:
             break

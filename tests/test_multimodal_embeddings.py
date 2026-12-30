@@ -195,7 +195,7 @@ def test_profiles_configure_media(clean_env, tmp_path: Path):
     path.write_text(
         'active = "text"\n'
         '[profiles.text]\nmodel = "m"\n'
-        '[profiles.vision]\nmodel = "m"\nmodalities = ["text", "image"]\n'
+        '[profiles.vision]\nmodel = "m"\ndocument_priority = -3\nmodalities = ["text", "image"]\n'
         'media_max_pixels = 500000\nmedia_max_dimension = 2048\nmedia_format = "png"\n'
         'media_jpeg_quality = 80\nvisual_query_instruction = "Find images"\n'
         '[profiles.broken]\nmodel = "m"\nmodalities = ["image"]\n'
@@ -218,6 +218,7 @@ def test_profiles_configure_media(clean_env, tmp_path: Path):
         "fmt": "png",
     }
     assert client.visual_query_instruction == "Find images"
+    assert client.document_priority == -3
     assert client.media_store.root == vision.shared_data_dir / "media"
     with pytest.raises(ValueError, match="broken"):
         set_active_profile("broken", path=path)
@@ -474,3 +475,31 @@ async def test_cache_failures_disable_the_cache(tmp_path: Path, monkeypatch, fai
     assert client._persistent_cache_failed and client._embedding_cache is None
     assert await client._get_embedding_cache() is None
     await client.close()
+
+
+async def test_document_priority_is_transport_only(tmp_path, monkeypatch):
+    baseline = make_client(tmp_path, cache_namespace="test")
+    monkeypatch.setenv("VECTOR_EMBEDDING_DOCUMENT_PRIORITY", "0")
+    client = make_client(tmp_path, config=VectorCoreSettings(), cache_namespace="test")
+    backend = Backend()
+    await attach(client, backend)
+    try:
+        assert baseline.configured_identity() == client.configured_identity()
+        assert baseline._persistent_cache_key("x") == client._persistent_cache_key("x")
+        assert baseline._multimodal_cache_key(
+            ITEM, role="document", instruction=None
+        ) == client._multimodal_cache_key(ITEM, role="document", instruction=None)
+        for role in ("document", "query"):
+            await client.embed_single("x", role=role)
+            await client.embed_multimodal_single(
+                ITEM, is_query=role == "query", inline_bytes={IMAGE_SHA: IMAGE}
+            )
+        assert [body.get("priority", "absent") for body in backend.bodies] == [
+            0,
+            0,
+            "absent",
+            "absent",
+        ]
+    finally:
+        await client.close()
+        await baseline.close()

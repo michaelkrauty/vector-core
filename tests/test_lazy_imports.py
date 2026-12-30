@@ -117,3 +117,13 @@ assert status == {expected_status!r}
 assert not set(sys.modules) & {BACKENDS!r}
 """
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True)
+
+
+def test_search_imports_no_sdk_or_inference_runtime() -> None:
+    code = """
+import sys
+from vector_core import QdrantStorage, HybridSearcher, EmbeddingClient
+from vector_core.storage import embedding_migration
+assert not {"qdrant_client", "grpc", "numpy", "rapidfuzz"}.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

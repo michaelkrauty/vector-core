@@ -5,8 +5,6 @@ from typing import TYPE_CHECKING
 from vector_core._lazy import lazy_exports
 
 if TYPE_CHECKING:
-    from qdrant_client.models import PayloadSchemaType
-
     from vector_core.storage.embedding_migration import (
         EmbeddingMigrationError,
         GenerationInfo,
@@ -21,6 +19,7 @@ if TYPE_CHECKING:
     )
     from vector_core.storage.hash_registry import HashRegistry, RegistryEntry
     from vector_core.storage.hybrid import HybridSearcher, SearchResult
+    from vector_core.storage.models import PayloadSchemaType
     from vector_core.storage.qdrant import (
         PayloadIndexSchema,
         PointId,
@@ -34,7 +33,7 @@ if TYPE_CHECKING:
 __getattr__, __dir__ = lazy_exports(
     __name__,
     {
-        "qdrant_client.models": ("PayloadSchemaType",),
+        "vector_core.storage.models": ("PayloadSchemaType",),
         "vector_core.storage.embedding_migration": (
             "EmbeddingMigrationError",
             "GenerationInfo",

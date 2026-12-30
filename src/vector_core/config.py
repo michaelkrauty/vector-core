@@ -23,6 +23,7 @@ _PROFILE_KEYS = (
     "concurrency",
     "global_concurrency",
     "timeout",
+    "document_priority",
     "document_retry_timeout_seconds",
     "query_retry_timeout_seconds",
     "profile",

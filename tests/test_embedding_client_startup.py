@@ -11,9 +11,9 @@ from typing import Any
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
 from tokenizers import Regex, Tokenizer, models, normalizers, pre_tokenizers, processors
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import (
     _BYTE_GROWTH,
     EmbeddingClient,
@@ -60,7 +60,7 @@ async def collection_setup(
 ) -> AsyncIterator[tuple[QdrantStorage, Callable[..., EmbeddingClient], list[str]]]:
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     storage = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     clients: list[EmbeddingClient] = []
     events: list[str] = []
     create_collection = storage.create_collection
