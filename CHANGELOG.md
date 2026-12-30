@@ -1,9 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [3.0.0] - 2026-12-30
 
-- Qdrant operations now use a small asynchronous REST client. The Qdrant SDK is needed only for development. Existing indexes, resumable migrations and embedding fingerprints are unchanged.
-- Set `VECTOR_EMBEDDING_DOCUMENT_PRIORITY` or `document_priority` in an embedding profile to send an integer priority with document requests. Query requests and cache keys are unchanged.
+Existing collections, vocabularies, caches and fingerprints stay valid, and a migration that was begun with 2.0.3 can be finished with this release.
+
+### Changed
+
+- **Breaking:** the package calls the REST interface of Qdrant itself and no longer depends on `qdrant-client`, which took more than a second to load. A command that searches needs about 0.6 seconds of CPU time instead of 1.8. `QdrantStorage.get_client()` returns the client in `vector_core.storage.rest`, which has the methods that this package and its users need, and which raises the errors defined there. The models for points, filters and queries are in `vector_core.storage.models`. Those of `qdrant-client` are still accepted.
+- A reply of Qdrant that is not complete and valid is an error, before anything is written or deleted because of it.
+
+### Added
+
+- `VECTOR_EMBEDDING_DOCUMENT_PRIORITY`, or `document_priority` in an embedding profile, adds an integer `priority` to embedding requests for documents, for servers that can let queries go first. It changes neither fingerprints nor cache keys.
 
 ## [2.0.3] - 2026-12-26
 
