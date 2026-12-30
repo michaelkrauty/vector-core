@@ -6,8 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
+
+from tests.memory import MemoryClient
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.settings import settings
+from vector_core.storage.models import (
     Distance,
     PayloadSchemaType,
     PointIdsList,
@@ -19,9 +22,6 @@ from qdrant_client.models import (
     VectorParams,
     WriteOrdering,
 )
-
-from vector_core.embeddings.sparse import SparseVector
-from vector_core.settings import settings
 from vector_core.storage.qdrant import (
     QdrantConnectionError,
     QdrantStorage,
@@ -83,7 +83,6 @@ class TestClientTransportTimeout:
             await storage._get_client()
 
         assert mock_cls.call_args.kwargs["timeout"] == 42
-        assert mock_cls.call_args.kwargs["check_compatibility"] is False
 
     @pytest.mark.asyncio
     async def test_reconnect_applies_timeout(self):
@@ -99,7 +98,6 @@ class TestClientTransportTimeout:
             await storage._reconnect()
 
         assert mock_cls.call_args.kwargs["timeout"] == 42
-        assert mock_cls.call_args.kwargs["check_compatibility"] is False
 
     def test_timeout_is_honoured_by_qdrant_client(self):
         """The value survives into the real client rather than being ignored.
@@ -109,7 +107,7 @@ class TestClientTransportTimeout:
         """
         storage = QdrantStorage(url="http://localhost:6333", timeout=42)
         client = storage._new_client()
-        assert client._client._timeout == 42
+        assert client._client.timeout == httpx.Timeout(42)
 
 
 class TestCollectionManagement:
@@ -845,7 +843,7 @@ class TestClientCreation:
 
         # Call _get_client
         with patch.object(
-            storage, "_new_client", return_value=AsyncQdrantClient(location=":memory:")
+            storage, "_new_client", return_value=MemoryClient()
         ):
             client = await storage._get_client()
 
@@ -885,7 +883,6 @@ class TestClientCreation:
                 url="http://localhost:6333",
                 api_key="test_key",
                 timeout=settings.qdrant_operation_timeout,
-                check_compatibility=False,
             )
 
 

@@ -9,9 +9,6 @@ import re
 from collections.abc import Callable, Collection, Container, Iterable
 from functools import lru_cache
 
-from rapidfuzz import process
-from rapidfuzz.distance import OSA, Levenshtein
-
 # Compiled regex patterns for tokenization (module-level for performance)
 # Matches identifiers, words and numbers: runs of ASCII letters, digits and underscores
 IDENTIFIER_PATTERN = re.compile(r"[a-zA-Z0-9_]+")
@@ -64,6 +61,8 @@ def levenshtein_distance(s1: str, s2: str) -> int:
     Returns:
         Minimum number of single-character edits to transform s1 into s2
     """
+    from rapidfuzz.distance import Levenshtein  # noqa: PLC0415
+
     return Levenshtein.distance(s1, s2)
 
 
@@ -88,7 +87,7 @@ def levenshtein_similarity(s1: str, s2: str) -> float:
     """
     if not s1 or not s2:
         return 0.0
-    return _similarity_from_distance(Levenshtein.distance(s1, s2), max(len(s1), len(s2)))
+    return _similarity_from_distance(levenshtein_distance(s1, s2), max(len(s1), len(s2)))
 
 
 def _max_qualifying_distance(max_len: int, threshold: float) -> int:
@@ -161,6 +160,9 @@ class FuzzyCandidateIndex:
         Returns:
             Tuple of (best_match, similarity) or (None, 0.0) if nothing qualifies
         """
+        from rapidfuzz import process  # noqa: PLC0415
+        from rapidfuzz.distance import OSA  # noqa: PLC0415
+
         target_len = len(token)
         best_match: str | None = None
         best_score = 0.0

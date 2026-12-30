@@ -7,8 +7,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
+
+from tests.memory import MemoryClient
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.storage.hybrid import HybridSearcher
+from vector_core.storage.models import (
     Distance,
     FieldCondition,
     Filter,
@@ -19,10 +22,7 @@ from qdrant_client.models import (
     SparseVectorParams,
     VectorParams,
 )
-from qdrant_client.models import SparseVector as QdrantSparseVector
-
-from vector_core.embeddings.sparse import SparseVector
-from vector_core.storage.hybrid import HybridSearcher
+from vector_core.storage.models import SparseVector as QdrantSparseVector
 
 
 def point(point_id: int, score: float) -> SimpleNamespace:
@@ -262,9 +262,9 @@ async def test_grouped_search_fetches_winners_and_sorts_tied_groups():
 
 
 @pytest.fixture
-async def corpus() -> AsyncIterator[AsyncQdrantClient]:
+async def corpus() -> AsyncIterator[MemoryClient]:
     """Points 1 to 4, which every search ranks in this order; 1 and 2 are in file a, others in b."""
-    client = AsyncQdrantClient(location=":memory:")
+    client = MemoryClient()
     await client.create_collection(
         "items",
         vectors_config={"dense": VectorParams(size=1, distance=Distance.DOT)},
@@ -295,7 +295,7 @@ async def corpus() -> AsyncIterator[AsyncQdrantClient]:
 
 @pytest.mark.parametrize("weights", [(0.5, 0.5), (1, 0), (0, 1)])
 async def test_server_ranked_ties_use_id_before_cutoff(
-    corpus: AsyncQdrantClient, weights: tuple[float, float]
+    corpus: MemoryClient, weights: tuple[float, float]
 ) -> None:
     # Opposite branch ranks tie under RRF. Single-branch queries tie on raw scores.
     fused = weights[0] == weights[1]
@@ -328,7 +328,7 @@ async def test_server_ranked_ties_use_id_before_cutoff(
         assert [r.id for r in result] == [1]
 
 
-def change_after_ranking(client: AsyncQdrantClient, payload: dict[str, Any]) -> None:
+def change_after_ranking(client: MemoryClient, payload: dict[str, Any]) -> None:
     """Let another writer change point 1 once the search has ranked it."""
 
     def late(read: Any) -> Any:
@@ -363,7 +363,7 @@ EITHER = Filter(
     ],
 )
 async def test_point_changed_after_ranking_must_still_match(
-    corpus: AsyncQdrantClient, options: dict[str, Any], change: dict[str, Any], expected: list[int]
+    corpus: MemoryClient, options: dict[str, Any], change: dict[str, Any], expected: list[int]
 ) -> None:
     before = await run_search(searcher(corpus), **options)
     assert [result.id for result in before] == ([1, 3] if "group_by" in options else [1, 2, 3, 4])
@@ -378,7 +378,7 @@ async def test_point_changed_after_ranking_must_still_match(
 
 @pytest.mark.parametrize("value", [1.0, True])
 async def test_value_of_another_type_is_another_group(
-    corpus: AsyncQdrantClient, value: object
+    corpus: MemoryClient, value: object
 ) -> None:
     await corpus.set_payload("items", {"number": 1}, points=[1])
     assert [r.id for r in await run_search(searcher(corpus), group_by="number")] == [1]
@@ -402,7 +402,7 @@ async def test_weights_that_differ_are_not_taken_as_equal(dense: float, sparse: 
 
 
 async def test_point_leaves_only_the_group_it_no_longer_belongs_to(
-    corpus: AsyncQdrantClient,
+    corpus: MemoryClient,
 ) -> None:
     before = await run_search(searcher(corpus), group_by="tags")
     assert [result.id for result in before] == [1, 1, 2]  # Point 1 represents both x and y.
@@ -413,7 +413,7 @@ async def test_point_leaves_only_the_group_it_no_longer_belongs_to(
 
 @pytest.mark.parametrize("filtered", [False, True])
 async def test_shared_group_representative_is_fetched_once(
-    corpus: AsyncQdrantClient, filtered: bool, monkeypatch: pytest.MonkeyPatch
+    corpus: MemoryClient, filtered: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     method = "scroll" if filtered else "retrieve"
     read = AsyncMock(wraps=getattr(corpus, method))

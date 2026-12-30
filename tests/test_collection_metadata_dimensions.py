@@ -4,8 +4,8 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.settings import settings
 from vector_core.storage.embedding_migration import (
@@ -19,7 +19,7 @@ from vector_core.storage.qdrant import QdrantStorage
 async def storage(request, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     result = QdrantStorage(url="http://isolated.invalid", embedding_dim=request.param)
-    result._client = AsyncQdrantClient(location=":memory:")
+    result._client = MemoryClient()
     yield result
     await result.close()
 

@@ -1,13 +1,12 @@
 """Complete-source dense coverage and reversible fragment generations, fully isolated."""
 
 from copy import deepcopy
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.api.points_api import jsonable_encoder
-from qdrant_client.models import PointsList, PointStruct, SparseVector, WriteOrdering
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.facts.database import FactStore
@@ -26,6 +25,7 @@ from vector_core.storage.embedding_fragments import (
     upsert_fragment_group,
 )
 from vector_core.storage.embedding_sources import stored_embedding_text
+from vector_core.storage.models import PointsList, PointStruct, SparseVector, WriteOrdering, encode
 from vector_core.storage.qdrant import QdrantStorage, generate_point_id
 
 
@@ -34,7 +34,7 @@ async def resources(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     monkeypatch.setattr(GlobalVocabulary, "_instance", None)
     storage = QdrantStorage(url="http://fragment-tests.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     vocab = GlobalVocabulary(db_path=tmp_path / "global_vocabulary.db")
     try:
         yield storage, vocab
@@ -278,7 +278,7 @@ async def test_normal_update_uses_byte_bounded_strong_writes_then_retires_only_i
     updated = await fragment_point(
         embedder(), point_id=7, payload={"content": "alpha"}, sparse=sparse, text="alpha"
     )
-    budget = max(len(jsonable_encoder(PointsList(points=[point])).encode()) for point in updated)
+    budget = max(len(encode(PointsList(points=[point]))) for point in updated)
     monkeypatch.setattr(migration, "_MAX_UPSERT_BYTES", budget)
     client = await storage.get_client()
     upsert = AsyncMock(wraps=client.upsert)
@@ -294,11 +294,11 @@ async def test_normal_update_uses_byte_bounded_strong_writes_then_retires_only_i
         selector = call.kwargs["points_selector"]
         deleted.extend(selector.points)
         assert call.kwargs["wait"] is True and call.kwargs["ordering"] == WriteOrdering.STRONG
-        assert len(jsonable_encoder(selector).encode()) <= budget
+        assert len(encode(selector)) <= budget
     assert set(deleted) == {point.id for point in old[1:]}
     for call in upsert.await_args_list:
         assert call.kwargs["wait"] is True and call.kwargs["ordering"] == WriteOrdering.STRONG
-        assert len(jsonable_encoder(PointsList(points=call.args[1])).encode()) <= budget
+        assert len(encode(PointsList(points=call.args[1]))) <= budget
 
 
 async def test_failed_normal_group_upsert_never_prunes_old_children(resources, monkeypatch):
@@ -651,7 +651,7 @@ async def test_plain_singleton_write_adds_marker_and_retires_old_children(resour
     assert set(points) == {7}
     assert payload == original and point.payload == original
     assert points[7].payload[FRAGMENT_KEY]["count"] == 1
-    assert points[7].vector == point.vector
+    assert encode(points[7].vector) == encode(point.vector)
     for key, value in original.items():
         assert points[7].payload[key] == value
 
@@ -670,7 +670,7 @@ async def test_public_group_writer_rejects_forged_child_before_any_write(resourc
     )
     child = group[1]
     marker = {**child.payload[FRAGMENT_KEY], "parent_id": 99}
-    group[1] = child.model_copy(update={"payload": {**child.payload, FRAGMENT_KEY: marker}})
+    group[1] = replace(child, payload={**child.payload, FRAGMENT_KEY: marker})
     client = await storage.get_client()
     upsert = AsyncMock()
     deletion = AsyncMock()

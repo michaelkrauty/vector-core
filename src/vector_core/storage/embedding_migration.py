@@ -27,29 +27,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
-from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
-from qdrant_client.models import (
-    CreateAlias,
-    CreateAliasOperation,
-    DeleteAlias,
-    DeleteAliasOperation,
-    FieldCondition,
-    Filter,
-    FilterSelector,
-    HasIdCondition,
-    HasVectorCondition,
-    IsEmptyCondition,
-    MatchAny,
-    MatchValue,
-    PayloadField,
-    PayloadSchemaType,
-    PointsList,
-    PointStruct,
-    Range,
-    SparseVector,
-    WriteOrdering,
-)
-
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingSpan
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.embeddings.media import (
@@ -72,7 +49,30 @@ from vector_core.storage.embedding_fragments import (
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text as _resolve_shared
 from vector_core.storage.embedding_sources import stored_embedding_input, stored_embedding_text
 from vector_core.storage.fragment_recovery import _delete_ids, _settle
+from vector_core.storage.models import (
+    CreateAlias,
+    CreateAliasOperation,
+    DeleteAlias,
+    DeleteAliasOperation,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    HasIdCondition,
+    HasVectorCondition,
+    IsEmptyCondition,
+    MatchAny,
+    MatchValue,
+    PayloadField,
+    PayloadSchemaType,
+    PointsList,
+    PointStruct,
+    Range,
+    SparseVector,
+    WriteOrdering,
+    encode,
+)
 from vector_core.storage.qdrant import PayloadIndexSchema, QdrantStorage, sparse_indices
+from vector_core.storage.rest import ResponseHandlingException, UnexpectedResponse
 from vector_core.utils.locking import async_file_lock
 
 logger = logging.getLogger(__name__)
@@ -656,8 +656,8 @@ class _WindowEmbedder:
 def _sparse_values(vector: Any) -> dict[int, float] | None:
     sparse = vector.get("sparse") if isinstance(vector, dict) else None
     if isinstance(sparse, dict):
-        sparse = SparseVector.model_validate(sparse)
-    if not isinstance(sparse, SparseVector):
+        sparse = SparseVector(**sparse)
+    if sparse is None or not hasattr(sparse, "indices"):
         return None
     return dict(zip(sparse.indices, sparse.values, strict=True))
 
@@ -854,7 +854,7 @@ async def _copy_points(  # noqa: PLR0912, PLR0915 - source-preserving migration 
                     )
                 continue
             sparse = record.vector.get("sparse") if isinstance(record.vector, dict) else None
-            if not isinstance(sparse, (SparseVector, dict)):
+            if not isinstance(sparse, dict) and not hasattr(sparse, "indices"):
                 sparse = None
             # Two missing sparse vectors do not make a reusable text copy.
             if sparse is None and media is None:
@@ -1255,28 +1255,11 @@ async def _prepare_copy_payload(payload: dict[str, Any], text_resolver: TextReso
 
 async def _upsert_copy_points(client: Any, collection: str, points: list[PointStruct]) -> None:
     """Bound actual UTF-8 REST bodies, retaining server-confirmed write ordering."""
-    envelope_bytes = len(
-        PointsList(points=[])
-        .model_dump_json(
-            by_alias=True,
-            exclude_none=True,
-            exclude_unset=True,
-        )
-        .encode()
-    )
+    envelope_bytes = len(encode(PointsList(points=[])))
     batch: list[PointStruct] = []
     batch_bytes = envelope_bytes
     for point in points:
-        # Match qdrant-client's REST serializer, including escaping, omitted
-        # fields, Unicode and float representation; payload character counts
-        # and fixed point-count batches cannot bound request size.
-        point_bytes = len(
-            point.model_dump_json(
-                by_alias=True,
-                exclude_none=True,
-                exclude_unset=True,
-            ).encode()
-        )
+        point_bytes = len(encode(point))
         if point_bytes + envelope_bytes > _MAX_UPSERT_BYTES:
             raise EmbeddingMigrationError(
                 f"Point {point.id!r} needs {point_bytes + envelope_bytes} serialized bytes, "

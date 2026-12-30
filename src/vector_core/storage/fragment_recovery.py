@@ -11,9 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from qdrant_client.models import PointIdsList, PointStruct, WriteOrdering
-
 from vector_core.settings import settings
+from vector_core.storage.models import PointIdsList, PointStruct, WriteOrdering, encode
 
 if TYPE_CHECKING:
     from vector_core.storage.qdrant import QdrantStorage
@@ -75,7 +74,7 @@ def _save_journal(
                     "introduced_ids": [
                         str(value) if isinstance(value, UUID) else value for value in introduced
                     ],
-                    "previous_points": [point.model_dump(mode="json") for point in previous],
+                    "previous_points": json.loads(encode(previous)),
                 },
                 stream,
                 ensure_ascii=False,
@@ -126,7 +125,7 @@ async def _delete_ids(client: Any, collection: str, point_ids: list[Any]) -> Non
         end = min(start + 128, len(point_ids))
         while True:
             selector = PointIdsList(points=point_ids[start:end])
-            size = len(selector.model_dump_json(exclude_none=True, exclude_unset=True).encode())
+            size = len(encode(selector))
             if size <= _MAX_UPSERT_BYTES:
                 break
             if end == start + 1:

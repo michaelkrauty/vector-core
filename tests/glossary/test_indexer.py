@@ -11,9 +11,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import PointStruct, PointVectors, SparseVector
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError, EmbeddingSpan
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.glossary import indexer as indexer_module
@@ -34,6 +33,7 @@ from vector_core.storage.embedding_fragments import (
 )
 from vector_core.storage.embedding_migration import active_embedding_collection
 from vector_core.storage.fragment_recovery import FragmentGroupRecoveryError
+from vector_core.storage.models import PointStruct, PointVectors, SparseVector
 from vector_core.storage.qdrant import QdrantStorage, generate_point_id
 
 
@@ -381,7 +381,7 @@ class TestIndexAllAgain:
         """An index of three entries, each split into three fragments."""
         monkeypatch.setattr(settings, "cache_dir", temp_db)
         storage = QdrantStorage(url="http://glossary-tests.invalid", embedding_dim=2)
-        storage._client = AsyncQdrantClient(location=":memory:")
+        storage._client = MemoryClient()
         embedder = EmbeddingClient(model="A", dim=2)
         embedder.embed_single = AsyncMock(return_value=[1.0, 0.0])
         embedder.embed_all = AsyncMock(side_effect=lambda texts, **_: [[1.0, 0.0] for _ in texts])

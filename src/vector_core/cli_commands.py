@@ -63,7 +63,7 @@ def _reading_config() -> Iterator[None]:
 
 def error_code(error: Exception) -> str:
     """Name what failed, for a caller that reads errors as JSON."""
-    from qdrant_client.http.exceptions import (  # noqa: PLC0415
+    from vector_core.storage.rest import (  # noqa: PLC0415
         ResponseHandlingException,
         UnexpectedResponse,
     )

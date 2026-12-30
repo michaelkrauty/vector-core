@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct, SparseVector
 
+from tests.memory import MemoryClient
 from vector_core import cli, cli_commands
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.settings import settings
@@ -21,7 +21,7 @@ from vector_core.storage.qdrant import QdrantStorage
 async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     store = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    store._client = AsyncQdrantClient(location=":memory:")
+    store._client = MemoryClient()
     await store.create_collection("corpus", dense_dim=2)
     yield store
     await store.close()

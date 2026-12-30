@@ -20,9 +20,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import CountResult, PointStruct, PointVectors, Record, SparseVector
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.facts import indexer as indexer_module
@@ -380,7 +380,7 @@ async def qdrant(temp_dir, monkeypatch):
     """In-process Qdrant, so read-back sees exactly what earlier writes stored."""
     monkeypatch.setattr(settings, "cache_dir", temp_dir)
     storage = QdrantStorage(url="http://facts-vocab-tests.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     try:
         yield storage
     finally:

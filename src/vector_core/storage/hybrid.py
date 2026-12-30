@@ -1,14 +1,16 @@
 """Hybrid search with RRF (Reciprocal Rank Fusion)."""
 
 import asyncio
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from typing import Any, TypeVar, cast
 
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.local.payload_value_extractor import value_by_key
-from qdrant_client.models import (
+from vector_core.embeddings.sparse import SparseVector
+from vector_core.search.rank_fusion import _fuse_ranked_lists
+from vector_core.settings import settings
+from vector_core.storage.models import (
     FieldCondition,
     Filter,
     HasIdCondition,
@@ -18,14 +20,11 @@ from qdrant_client.models import (
     RrfQuery,
     ScoredPoint,
 )
-from qdrant_client.models import (
+from vector_core.storage.models import (
     SparseVector as QdrantSparseVector,
 )
-
-from vector_core.embeddings.sparse import SparseVector
-from vector_core.search.rank_fusion import _fuse_ranked_lists
-from vector_core.settings import settings
 from vector_core.storage.qdrant import QdrantStorage
+from vector_core.storage.rest import AsyncQdrantClient
 from vector_core.utils.async_helpers import _gather_requests
 
 T = TypeVar("T", ScoredPoint, PointGroup)
@@ -38,6 +37,20 @@ def _stable_ties(ranked: Sequence[T], score: Callable[[T], float]) -> list[T]:
         for _, tied in groupby(ranked, key=score)
         for item in sorted(tied, key=lambda item: (str(item.id), type(item.id).__name__))
     ]
+
+
+def _group_values(payload: dict[str, Any], path: str) -> list[Any]:
+    """Resolve nested group keys, including array wildcards and numeric indices."""
+    values: list[Any] = [payload]
+    for field, index in re.findall(r'("[^"]*"|[\w-]+)|\[(\d*)\]', path):
+        if field:
+            key = field.strip('"')
+            values = [v[key] for v in values if isinstance(v, dict) and key in v]
+        elif index:
+            values = [v[int(index)] for v in values if isinstance(v, list) and len(v) > int(index)]
+        else:
+            values = [item for v in values if isinstance(v, list) for item in v]
+    return [item for v in values for item in (v if isinstance(v, list) else [v])]
 
 
 def _score(point: ScoredPoint) -> float:
@@ -431,7 +444,7 @@ class HybridSearcher:
                     # A point may have moved to another group since it was ranked.
                     if any(
                         value == group_id and type(value) is type(group_id)
-                        for value in value_by_key(payloads.get(point_id, {}), group_by) or ()
+                        for value in _group_values(payloads.get(point_id, {}), group_by)
                     )
                 ]
         except TimeoutError as e:

@@ -4,9 +4,9 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import PointStruct, SparseVector
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.facts.database import FactStore
@@ -27,7 +27,7 @@ from vector_core.storage.qdrant import QdrantStorage, generate_point_id
 async def resources(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path / "cache")
     storage = QdrantStorage(url="http://shared-test.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     glossary = GlossaryStore(db_path=tmp_path / "glossary.db")
     facts = FactStore(db_path=tmp_path / "facts.db")
     vocab = GlobalVocabulary(db_path=tmp_path / "vocab.db")

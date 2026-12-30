@@ -6,11 +6,10 @@ vectors, used by the indexers of notes, documents and code.
 
 from typing import Any
 
-from qdrant_client.models import PointStruct
-from qdrant_client.models import SparseVector as QdrantSparseVector
-
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage import generate_point_id
+from vector_core.storage.models import PointStruct
+from vector_core.storage.models import SparseVector as QdrantSparseVector
 
 
 def create_hybrid_point(

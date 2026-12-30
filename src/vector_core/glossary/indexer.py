@@ -8,16 +8,6 @@ from functools import partial
 from typing import Any
 from uuid import UUID
 
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    HasVectorCondition,
-    MatchValue,
-    PayloadSchemaType,
-    PointStruct,
-    Record,
-)
-
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingSpan
 from vector_core.embeddings.global_vocab import GlobalVocabulary
 from vector_core.glossary.models import GlossaryEntry
@@ -39,6 +29,15 @@ from vector_core.storage.embedding_migration import (
 )
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text
 from vector_core.storage.hybrid import HybridSearcher
+from vector_core.storage.models import (
+    FieldCondition,
+    Filter,
+    HasVectorCondition,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
+    Record,
+)
 from vector_core.storage.qdrant import QdrantStorage, generate_point_id, sparse_indices
 from vector_core.utils.hashing import hash_content
 

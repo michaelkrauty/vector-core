@@ -4,10 +4,10 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from qdrant_client.models import FieldCondition, MatchValue
 
 from vector_core.embeddings.sparse import SparseVector
 from vector_core.storage.hybrid import HybridSearcher, SearchResult
+from vector_core.storage.models import FieldCondition, MatchValue
 
 
 class TestSearchResult:

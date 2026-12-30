@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Qdrant operations now use a small asynchronous REST client. The Qdrant SDK is needed only for development. Existing indexes, resumable migrations and embedding fingerprints are unchanged.
+
 ## [2.0.3] - 2026-12-26
 
 ### Changed

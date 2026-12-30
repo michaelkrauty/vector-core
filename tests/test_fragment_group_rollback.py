@@ -9,10 +9,9 @@ from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.api.points_api import jsonable_encoder
-from qdrant_client.models import PointIdsList, PointsList, PointStruct, SparseVector, WriteOrdering
+from qdrant_client.models import PointStruct
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.facts.indexer import FactIndexer
 from vector_core.settings import settings
@@ -25,6 +24,13 @@ from vector_core.storage.embedding_fragments import (
     upsert_fragment_group,
 )
 from vector_core.storage.fragment_recovery import FragmentGroupRecoveryError
+from vector_core.storage.models import (
+    PointIdsList,
+    PointsList,
+    SparseVector,
+    WriteOrdering,
+    encode,
+)
 from vector_core.storage.qdrant import QdrantStorage
 
 
@@ -32,7 +38,7 @@ from vector_core.storage.qdrant import QdrantStorage
 async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     storage = QdrantStorage(url="http://rollback-tests.invalid", embedding_dim=2)
-    storage._client = AsyncQdrantClient(location=":memory:")
+    storage._client = MemoryClient()
     await storage.create_collection("corpus", dense_dim=2)
     try:
         yield storage
@@ -104,7 +110,7 @@ async def replacement(storage, monkeypatch, *, existing=True):
     assert journals() == []
     before = await snapshot(storage)
     new = await group("replacement beta " * 60 + "TAILNEEDLE")
-    budget = max(len(jsonable_encoder(PointsList(points=[point])).encode()) for point in old + new)
+    budget = max(len(encode(PointsList(points=[point]))) for point in old + new)
     monkeypatch.setattr(migration, "_MAX_UPSERT_BYTES", budget)
     return old, new, before, budget
 
@@ -112,7 +118,7 @@ async def replacement(storage, monkeypatch, *, existing=True):
 def assert_write(args, kwargs, budget):
     assert kwargs["wait"] is True
     assert kwargs["ordering"] == WriteOrdering.STRONG
-    assert len(jsonable_encoder(PointsList(points=args[1])).encode()) <= budget
+    assert len(encode(PointsList(points=args[1]))) <= budget
 
 
 async def assert_new_coverage(storage, new, before):

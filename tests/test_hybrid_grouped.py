@@ -4,7 +4,6 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     Distance,
     FieldCondition,
@@ -17,8 +16,9 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.sparse import SparseVector
-from vector_core.storage.hybrid import HybridSearcher, settings
+from vector_core.storage.hybrid import HybridSearcher, _group_values, settings
 
 
 def group(key, point_id, score=1.0, **payload):
@@ -51,7 +51,7 @@ def searcher_with(client, **kwargs):
 
 async def test_grouped_retrieval_avoids_chunk_starvation():
     """Even a document dominating point ranks cannot consume the group budget."""
-    client = AsyncQdrantClient(location=":memory:")
+    client = MemoryClient()
     try:
         await client.create_collection(
             "chunks",
@@ -226,3 +226,10 @@ async def test_grouped_timeout_cancels_branches_and_preserves_context(monkeypatc
             group_by="file",
         )
     assert sorted(cancelled) == ["dense", "sparse"]
+
+
+def test_group_keys_in_nested_arrays():
+    payload = {"items": [{"a.b": [1, 2]}, {"a.b": [3]}]}
+    assert _group_values(payload, 'items[]."a.b"') == [1, 2, 3]
+    assert _group_values(payload, 'items[0]."a.b"[1]') == [2]
+    assert _group_values(payload, 'items[2]."a.b"') == []

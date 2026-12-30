@@ -6,24 +6,23 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.api.points_api import jsonable_encoder
-from qdrant_client.http.exceptions import ResponseHandlingException
-from qdrant_client.models import PointsList, PointStruct, SparseVector, WriteOrdering
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient
 from vector_core.settings import settings
 from vector_core.storage import embedding_migration as migration
 from vector_core.storage.embedding_fragments import source_hash
 from vector_core.storage.embedding_sources import resolve_shared_embedding_text
+from vector_core.storage.models import PointsList, PointStruct, SparseVector, WriteOrdering, encode
 from vector_core.storage.qdrant import QdrantStorage
+from vector_core.storage.rest import ResponseHandlingException
 
 
 @pytest.fixture
 async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     result = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    result._client = AsyncQdrantClient(location=":memory:")
+    result._client = MemoryClient()
     yield result
     await result.close()
 
@@ -59,7 +58,7 @@ async def records(storage, collection):
 
 def rest_body(points):
     # Use Qdrant's actual REST encoder, including its exclude-unset/none behavior.
-    return jsonable_encoder(PointsList(points=points)).encode("utf-8")
+    return encode(PointsList(points=points))
 
 
 async def test_two_generations_restore_content_reference_without_domain_resolver(storage):

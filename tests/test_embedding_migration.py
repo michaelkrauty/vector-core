@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     PayloadIndexInfo,
     PayloadSchemaType,
@@ -16,6 +15,7 @@ from qdrant_client.models import (
     TextIndexParams,
 )
 
+from tests.memory import MemoryClient
 from vector_core.embeddings.client import EmbeddingClient, EmbeddingServiceError
 from vector_core.embeddings.identity import EmbeddingIdentity
 from vector_core.settings import settings
@@ -37,7 +37,7 @@ from vector_core.storage.qdrant import QdrantStorage
 async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "cache_dir", tmp_path)
     result = QdrantStorage(url="http://isolated.invalid", embedding_dim=2)
-    result._client = AsyncQdrantClient(location=":memory:")
+    result._client = MemoryClient()
     yield result
     await result.close()
 

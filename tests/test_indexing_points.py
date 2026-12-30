@@ -3,7 +3,6 @@
 import uuid
 
 import pytest
-from qdrant_client.models import PointStruct
 
 from vector_core import SparseVector
 from vector_core.indexing.points import (
@@ -11,6 +10,7 @@ from vector_core.indexing.points import (
     create_hybrid_point_with_key,
     sparse_to_qdrant,
 )
+from vector_core.storage.models import PointStruct
 
 
 @pytest.fixture
