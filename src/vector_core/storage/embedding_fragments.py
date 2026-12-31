@@ -67,6 +67,8 @@ _CHILD_FIELDS = {
     "doc_type",
     "chunk_index",
     "section_title",
+    "page_starts",
+    "pdf_text_version",
     "glossary_id",
     "domain",
     "term",

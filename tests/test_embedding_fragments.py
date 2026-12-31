@@ -101,6 +101,8 @@ async def test_fragments_preserve_canonical_raw_and_sparse_with_real_snippet_vec
         "tags": ["test"],
         "chunk_index": 4,
         "section_title": "Section",
+        "page_starts": [0, 450],
+        "pdf_text_version": 1,
         "char_start": 400,
         "char_end": 999,
         "content": raw,
@@ -130,6 +132,8 @@ async def test_fragments_preserve_canonical_raw_and_sparse_with_real_snippet_vec
             assert point.payload["char_start"] == 400 + marker["start"]
             assert point.payload["char_end"] == 400 + marker["end"]
             assert point.payload["document_id"] == "doc"
+            assert point.payload["page_starts"] == [0, 450]
+            assert point.payload["pdf_text_version"] == 1
             actual_sparse = vocab.vectorize_document(point.payload["content"])
             assert point.vector["sparse"] == SparseVector(
                 indices=actual_sparse.indices,
