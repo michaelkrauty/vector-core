@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.0.2] - 2026-12-31
+
+Existing collections, vocabularies, caches and fingerprints stay valid.
+
+### Fixed
+
+- Fragments of a passage keep `page_starts` and `pdf_text_version` when a collection is migrated to another embedding model. mcp-docs 3.6 stores with them where the pages of a PDF begin, and hits in a fragment had no page number after a migration.
+
 ## [3.0.1] - 2026-12-30
 
 ### Changed
