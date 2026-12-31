@@ -7,6 +7,8 @@ This module uses only the standard library, so a command can parse its arguments
 and answer ``--help`` before it imports a backend.
 """
 
+import atexit
+import gc
 import json
 import math
 import os
@@ -47,6 +49,10 @@ def run_cli(main_fn: Callable[[], int | None]) -> int:
 
     A closed stdout ends the command quietly with 0, and an interrupt with 130.
     """
+    # Most commands end before they have garbage to speak of. To look for it while they load
+    # their modules, and once more in all of these at the end, takes a third of their time.
+    gc.set_threshold(100_000)
+    atexit.register(gc.freeze)
     try:
         try:
             status = main_fn() or 0

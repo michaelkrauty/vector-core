@@ -160,6 +160,16 @@ def test_broken_pipe_exits_cleanly(action: str) -> None:
     assert stderr == b""
 
 
+def test_a_command_hardly_looks_for_garbage() -> None:
+    code = (
+        "import atexit, gc, sys; from vector_core.cli_utils import run_cli; "
+        "atexit.register(lambda: print(gc.get_freeze_count() > 1000)); "  # runs last
+        "sys.exit(run_cli(lambda: print(gc.isenabled(), gc.get_threshold()[0] > 50_000)))"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert done.stdout == "True True\nTrue\n"
+
+
 def test_module_imports_in_isolated_interpreter() -> None:
     path = Path(__file__).resolve().parents[1] / "src/vector_core/cli_utils.py"
     code = (
