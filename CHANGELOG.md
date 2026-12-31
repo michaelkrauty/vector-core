@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.0.1] - 2026-12-30
+
+### Changed
+
+- Commands need about a third less CPU time. `run_cli` lets Python look for garbage only rarely while a command runs, and not once more in everything at the end.
+
 ## [3.0.0] - 2026-12-30
 
 Existing collections, vocabularies, caches and fingerprints stay valid, and a migration that was begun with 2.0.3 can be finished with this release.
